@@ -100,6 +100,7 @@ def test_check_latest_release_merges_sha256sums_and_digest(monkeypatch) -> None:
             return _FakeResponse(sums)
         return _FakeResponse(release_json)
 
+    monkeypatch.setattr(updater, "build_ssl_context", lambda: None)
     monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
     has_upd, info = updater.check_latest_release(current_version="2.2.0")
     assert has_upd
@@ -280,6 +281,7 @@ def test_check_latest_release_skips_other_platform_and_prerelease(monkeypatch) -
             raise AssertionError("should not fetch SHA256SUMS.txt for skipped release")
         return _FakeResponse(releases_payload)
 
+    monkeypatch.setattr(updater, "build_ssl_context", lambda: None)
     monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
 
     # Windows 2.2.1 must NOT be prompted to update by Linux-only v2.2.2
@@ -321,6 +323,7 @@ def test_check_latest_release_no_matching_platform_reports_no_update(monkeypatch
     linux_only = json.dumps(
         [_make_release_entry("v2.2.2", ["JLU-DrCOM-NG-2.2.2-linux-x86_64.tar.gz"])]
     ).encode("utf-8")
+    monkeypatch.setattr(updater, "build_ssl_context", lambda: None)
     monkeypatch.setattr(
         updater.urllib.request, "urlopen", lambda req, timeout=12.0: _FakeResponse(linux_only)
     )
@@ -369,6 +372,7 @@ def test_check_latest_release_mirror_single_object_and_404_fallback(monkeypatch)
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
         return _FakeResponse(single_win_release)
 
+    monkeypatch.setattr(updater, "build_ssl_context", lambda: None)
     monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
     has_upd_win, info_win = updater.check_latest_release(
         current_version="2.2.1",

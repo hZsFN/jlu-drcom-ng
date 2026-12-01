@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -9,16 +10,33 @@ import 'package:jlu_drcom/jlu_drcom.dart';
 /// [DrcomApp] 的 `start()` 是个一直跑到断线的长 Future，UI 不能 await 它，
 /// 所以这里把它包成 fire-and-forget，并用每秒一次的 tick 把在线时长刷出来。
 class DrcomController extends ChangeNotifier {
-  DrcomController({ConfigStore? store, StatsStore? stats})
-      : store = store ?? ConfigStore() {
+  DrcomController({
+    ConfigStore? store,
+    StatsStore? stats,
+    this.coreApiPort = 61441,
+    this.coreStatusFetcher,
+    String? coreShutdownFlagPath,
+    this.watchNativeCore = true,
+  }) : store = store ?? ConfigStore() {
     config = this.store.load();
     this.stats = stats ??
         StatsStore(
           File(this.store.path.replaceFirst(configFileName, statsFileName)),
         );
+    _coreShutdownFlagPath = coreShutdownFlagPath ??
+        this.store.path.replaceFirst(configFileName, 'core-shutdown.flag');
+    _coreTokenPath =
+        this.store.path.replaceFirst(configFileName, 'core-token.txt');
   }
 
   final ConfigStore store;
+  final int coreApiPort;
+  final Future<Map<String, Object?>?> Function()? coreStatusFetcher;
+  final bool watchNativeCore;
+  late final String _coreShutdownFlagPath;
+  late final String _coreTokenPath;
+  final double _startedAtEpoch =
+      DateTime.now().millisecondsSinceEpoch / 1000.0;
   late AppConfig config;
 
   /// 在线时长 / 断线 / 流量的账簿（与 [DrcomApp] 共用同一份，别各开一个）。
@@ -47,11 +65,24 @@ class DrcomController extends ChangeNotifier {
 
   DrcomApp? _app;
   Timer? _ticker;
+  Timer? _coreWatcher;
   final List<AppLogLine> _logs = <AppLogLine>[];
   String _error = '';
   bool _disposed = false;
+  bool _coreDetected = false;
+  int? _corePid;
+  Map<String, Object?>? _coreStatus;
+  bool _coreShutdownRequested = false;
+  String _coreShutdownReason = '';
+  bool _pollingCore = false;
+  DateTime? _lastTokenMtime;
+  int _idlePollTick = 0;
 
   bool get running => _app != null;
+  bool get coreDetected => _coreDetected;
+  bool get coreShutdownRequested => _coreShutdownRequested;
+  String get coreShutdownReason => _coreShutdownReason;
+  Map<String, Object?>? get coreStatus => _coreStatus;
   String get error => _error;
   List<AppLogLine> get logs => List<AppLogLine>.unmodifiable(_logs);
   List<Account> get accounts => config.accounts;
@@ -59,7 +90,9 @@ class DrcomController extends ChangeNotifier {
 
   /// 当前状态。引擎没起来时给一份自己的兜底载荷，字段与
   /// [DrcomApp.statusPayload] 保持一致，UI 不用分两套渲染。
-  Map<String, Object?> get status => _app?.statusPayload() ?? _idleStatus();
+  Map<String, Object?> get status =>
+      _app?.statusPayload() ??
+      (_coreDetected && _coreStatus != null ? _coreStatus! : _idleStatus());
 
   /// 状态文件路径（界面上显示给人看）。
   String get statusPath =>
@@ -272,10 +305,168 @@ class DrcomController extends ChangeNotifier {
 
   /// 退出前调用：停引擎、停定时器。
   Future<void> shutdown() async {
+    _coreWatcher?.cancel();
+    _coreWatcher = null;
     _app?.stop();
     _app = null;
     _stopTicker();
     _disposed = true;
+  }
+
+  /// 开始监听原生核心 `drcomd` 的存活与主动退出信号（`CMD_QUIT` / `/shutdown`）。
+  void startCoreWatcher({Duration interval = const Duration(seconds: 1)}) {
+    if (!watchNativeCore || _disposed || _coreShutdownRequested) return;
+    _coreWatcher?.cancel();
+    _idlePollTick = 0;
+    unawaited(pollCoreStatus());
+    _coreWatcher = Timer.periodic(interval, (_) => _onCoreWatchTick());
+  }
+
+  void _onCoreWatchTick() {
+    if (_disposed || _coreShutdownRequested) {
+      _coreWatcher?.cancel();
+      return;
+    }
+    _idlePollTick++;
+    if (_coreDetected || coreStatusFetcher != null) {
+      unawaited(pollCoreStatus());
+      return;
+    }
+    bool shouldProbe = _idlePollTick % 5 == 0;
+    try {
+      final tokenFile = File(_coreTokenPath);
+      if (tokenFile.existsSync()) {
+        final modified = tokenFile.lastModifiedSync();
+        if (_lastTokenMtime == null || modified != _lastTokenMtime) {
+          _lastTokenMtime = modified;
+          shouldProbe = true;
+        }
+      }
+      if (!shouldProbe && File(_coreShutdownFlagPath).existsSync()) {
+        shouldProbe = true;
+      }
+    } on Object {
+      // 文件探测失败时退回常规周期探测。
+    }
+    if (shouldProbe) {
+      unawaited(pollCoreStatus());
+    }
+  }
+
+  /// 查询一次 `drcomd` 状态并判断其是否主动退出或意外崩溃。
+  Future<void> pollCoreStatus() async {
+    if (_disposed || _pollingCore || _coreShutdownRequested) return;
+    _pollingCore = true;
+    try {
+      final Map<String, Object?>? payload = await _fetchCoreStatus();
+      if (_disposed || _coreShutdownRequested) return;
+      if (payload != null) {
+        _coreDetected = true;
+        _coreStatus = payload;
+        final Object? pidVal = payload['pid'];
+        if (pidVal is num && pidVal.toInt() > 0) {
+          _corePid = pidVal.toInt();
+        }
+        if (payload['shutting_down'] == true) {
+          final String reason =
+              payload['shutdown_reason']?.toString() ?? 'tray_quit';
+          _triggerCoreShutdown(reason: reason.isEmpty ? 'tray_quit' : reason);
+          return;
+        }
+        _notify();
+        return;
+      }
+
+      final Map<String, Object?>? flag = _readFreshShutdownFlag();
+      if (flag != null) {
+        final String reason = flag['reason']?.toString() ?? 'tray_quit';
+        _triggerCoreShutdown(reason: reason.isEmpty ? 'tray_quit' : reason);
+        return;
+      }
+
+      if (_coreDetected) {
+        // 核心之前在线/存活，但既没报 shutting_down 也没写主动退出标记 -> 意外退出。
+        _coreDetected = false;
+        _coreStatus = null;
+        _corePid = null;
+        _error = '原生核心 drcomd 已意外退出';
+        _appendLog('原生核心 drcomd 已意外退出（非主动关闭），界面保持打开');
+      }
+    } finally {
+      _pollingCore = false;
+    }
+  }
+
+  Future<Map<String, Object?>?> _fetchCoreStatus() async {
+    final fetcher = coreStatusFetcher;
+    if (fetcher != null) {
+      try {
+        return await fetcher();
+      } on Object {
+        return null;
+      }
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 500);
+    try {
+      final req = await client
+          .get('127.0.0.1', coreApiPort, '/status')
+          .timeout(const Duration(milliseconds: 700));
+      final resp =
+          await req.close().timeout(const Duration(milliseconds: 700));
+      if (resp.statusCode != HttpStatus.ok) {
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        return decoded.cast<String, Object?>();
+      }
+      return null;
+    } on Object {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Map<String, Object?>? _readFreshShutdownFlag() {
+    try {
+      final file = File(_coreShutdownFlagPath);
+      if (!file.existsSync()) return null;
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map) return null;
+      final map = decoded.cast<String, Object?>();
+      if (map['intentional'] != true) return null;
+      final Object? flagPid = map['pid'];
+      if (_corePid != null && flagPid is num && flagPid.toInt() != _corePid) {
+        return null;
+      }
+      final Object? tsVal = map['timestamp'];
+      if (tsVal is num) {
+        final double minEpoch =
+            _coreDetected ? (_startedAtEpoch - 2.0) : _startedAtEpoch;
+        if (tsVal.toDouble() < minEpoch) {
+          return null;
+        }
+      } else if (!_coreDetected) {
+        return null;
+      }
+      return map;
+    } on Object {
+      return null;
+    }
+  }
+
+  void _triggerCoreShutdown({required String reason}) {
+    if (_coreShutdownRequested) return;
+    _coreShutdownRequested = true;
+    _coreShutdownReason = reason;
+    _coreDetected = false;
+    _coreWatcher?.cancel();
+    _coreWatcher = null;
+    _appendLog('原生核心已从托盘或接口退出（$reason），客户端一并关闭');
+    _notify();
   }
 
   void _onLog(AppLogLine line) {
@@ -390,6 +581,8 @@ class DrcomController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _coreWatcher?.cancel();
+    _coreWatcher = null;
     _stopTicker();
     super.dispose();
   }

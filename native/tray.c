@@ -305,4 +305,106 @@ void tray_destroy(tray_t *t)
     free(t);
 }
 
+typedef struct {
+    HWND hwnd;
+    DWORD pid;
+} ui_window_match_t;
+
+static BOOL CALLBACK enum_ui_window_cb(HWND hwnd, LPARAM lp)
+{
+    ui_window_match_t *m = (ui_window_match_t *)lp;
+    WCHAR cls[128] = {0};
+    WCHAR title[256] = {0};
+
+    if (!GetClassNameW(hwnd, cls, (int)ARRAYSIZE(cls))) return TRUE;
+    if (wcscmp(cls, L"FLUTTER_RUNNER_WIN32_WINDOW") != 0) return TRUE;
+    if (!GetWindowTextW(hwnd, title, (int)ARRAYSIZE(title))) return TRUE;
+
+    if (wcsncmp(title, L"JLU DrCOM", 9) == 0 || wcscmp(title, L"jlu_drcom_app") == 0) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        m->hwnd = hwnd;
+        m->pid = pid;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static int single_instance_mutex_held(void)
+{
+    static const WCHAR *const names[] = {
+        L"Global\\JLU-DrCOM-NG-SingleInstance",
+        L"Local\\JLU-DrCOM-NG-SingleInstance"
+    };
+    for (size_t i = 0; i < ARRAYSIZE(names); i++) {
+        HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, names[i]);
+        if (h) {
+            CloseHandle(h);
+            return 1;
+        }
+        if (GetLastError() == ERROR_ACCESS_DENIED) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void restore_ui_window(const ui_window_match_t *m)
+{
+    if (!m || !m->hwnd || !IsWindow(m->hwnd)) return;
+    if (m->pid != 0) {
+        AllowSetForegroundWindow(m->pid);
+    }
+    UINT wm_wake = RegisterWindowMessageW(L"JLU-DrCOM-NG-WakeUI");
+    if (wm_wake) {
+        PostMessageW(m->hwnd, wm_wake, 0, 0);
+    }
+    if (IsIconic(m->hwnd)) {
+        ShowWindow(m->hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(m->hwnd, SW_SHOW);
+    }
+    SetForegroundWindow(m->hwnd);
+}
+
+int tray_wake_existing_ui_with(const wchar_t *global_event,
+                               const wchar_t *local_event,
+                               int allow_window_scan)
+{
+    const wchar_t *events[2] = { global_event, local_event };
+    HANDLE h_wake = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (!events[i] || !events[i][0]) continue;
+        h_wake = OpenEventW(EVENT_MODIFY_STATE, FALSE, events[i]);
+        if (h_wake) break;
+    }
+
+    ui_window_match_t match = { NULL, 0 };
+    if (allow_window_scan) {
+        EnumWindows(enum_ui_window_cb, (LPARAM)&match);
+    }
+
+    if (h_wake) {
+        SetEvent(h_wake);
+        CloseHandle(h_wake);
+        if (match.hwnd) {
+            restore_ui_window(&match);
+        }
+        return 1;
+    }
+
+    if (allow_window_scan && match.hwnd && single_instance_mutex_held()) {
+        restore_ui_window(&match);
+        return 1;
+    }
+    return 0;
+}
+
+int tray_wake_existing_ui(void)
+{
+    return tray_wake_existing_ui_with(L"Global\\JLU-DrCOM-NG-WakeUI",
+                                     L"Local\\JLU-DrCOM-NG-WakeUI",
+                                     1);
+}
+
 #endif /* _WIN32 */

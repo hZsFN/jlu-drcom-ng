@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from drcom.binding import (  # noqa: E402
+    IS_WINDOWS,
     WSAEACCES,
     WSAEADDRINUSE,
     detect_conflict_suspects,
@@ -29,7 +30,7 @@ from drcom.binding import (  # noqa: E402
     netsh_hint,
     probe_bind,
     read_excluded_port_ranges,
-    scan_port_window,
+    windows_reserved_port_remediation,
 )
 
 
@@ -44,11 +45,13 @@ def main() -> int:
     code = probe_bind(port)
 
     if options.json:
+        excluded_ranges = read_excluded_port_ranges()
         payload = {
             "port": port,
             "bindable": code is None,
             "error_code": code,
-            "excluded_ranges": [list(r) for r in read_excluded_port_ranges()],
+            "excluded_ranges": [list(r) for r in excluded_ranges],
+            "excluded_covers_port": any(lo <= port <= hi for lo, hi in excluded_ranges),
             "suspects": detect_conflict_suspects(),
         }
         if code is not None:
@@ -102,6 +105,8 @@ def main() -> int:
     else:
         print("  （读不到。本机没有管理员权限时 netsh 也可能返回空。）")
     print(f"目标端口是否落在其中：{'是' if covered else '否'}")
+    if covered and IS_WINDOWS and code != WSAEACCES:
+        print(f"\n保留区间处理建议：\n{windows_reserved_port_remediation(port)}")
 
     free = find_free_nearby(port, limit=8)
     if free:

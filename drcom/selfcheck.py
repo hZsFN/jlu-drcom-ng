@@ -328,14 +328,14 @@ def _check_bind(report: Report, controller) -> None:
 
 
 def _check_reserved(report: Report, controller) -> None:
-    from .binding import read_excluded_port_ranges
+    from .binding import read_excluded_port_ranges, windows_reserved_port_remediation
 
     port = controller.config.auth.bind_port
     ranges = read_excluded_port_ranges()
     if not ranges:
         if not IS_WINDOWS and Path("/proc/sys/net/ipv4/ip_local_reserved_ports").exists():
             report.add(Check("reserved", "系统保留端口", OK,
-                             "未设置内核保留端口区间，61440 可正常使用", ""))
+                             f"未设置内核保留端口区间，{port} 可正常使用", ""))
             return
         report.add(Check("reserved", "系统保留端口", SKIP,
                          "读不到系统的保留端口区间" + ("（需要管理员权限读取 HKLM）" if IS_WINDOWS else ""),
@@ -344,13 +344,13 @@ def _check_reserved(report: Report, controller) -> None:
     covering = [r for r in ranges if r[0] <= port <= r[1]]
     if covering:
         hint = (
-            f"用管理员 PowerShell 执行：\nnetsh int ipv4 set dynamicport udp start={port} num=1\n"
+            windows_reserved_port_remediation(port) + "\n"
             if IS_WINDOWS
             else "检查 `/proc/sys/net/ipv4/ip_local_reserved_ports` 并用 `sysctl` 移除对应端口区间，\n"
         )
         report.add(Check("reserved", "系统保留端口", FAIL,
                          f"UDP {port} 落在系统保留区间 {covering[0][0]}-{covering[0][1]}",
-                         hint + "或把「设置」里的绑定端口换到保留区间之外。"))
+                         hint + "（注意：不建议仅靠在「设置」里改绑定端口绕过，因为多数服务端只向 61440 回包。）"))
         return
     report.add(Check("reserved", "系统保留端口", OK,
                      f"UDP {port} 不在保留区间内（共 {len(ranges)} 段）", ""))

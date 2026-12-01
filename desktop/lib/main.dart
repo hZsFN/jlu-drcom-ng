@@ -71,25 +71,68 @@ Future<void> main() async {
 }
 
 class DrcomRoot extends StatefulWidget {
-  const DrcomRoot({super.key, required this.controller});
+  const DrcomRoot({
+    super.key,
+    required this.controller,
+    this.enableNativePlugins = true,
+    this.onCoreShutdownExit,
+  });
 
   final DrcomController controller;
+  final bool enableNativePlugins;
+  final Future<void> Function()? onCoreShutdownExit;
 
   @override
   State<DrcomRoot> createState() => _DrcomRootState();
 }
 
 class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener {
+  static const MethodChannel _lifecycleChannel =
+      MethodChannel('jlu_drcom/lifecycle');
+
   DrcomController get _controller => widget.controller;
+  bool _quitting = false;
 
   @override
   void initState() {
     super.initState();
-    windowManager.addListener(this);
-    windowManager.setPreventClose(true);
-    trayManager.addListener(this);
-    _setupTray();
+    _controller.addListener(_onControllerChanged);
+    _controller.startCoreWatcher();
+    if (widget.enableNativePlugins) {
+      windowManager.addListener(this);
+      windowManager.setPreventClose(true);
+      trayManager.addListener(this);
+      _setupTray();
+      _lifecycleChannel.setMethodCallHandler(_handleLifecycleMethod);
+    }
     _maybeAutoLogin();
+  }
+
+  Future<void> _handleLifecycleMethod(MethodCall call) async {
+    if (call.method == 'wake') {
+      await _showAndFocusWindow();
+    }
+  }
+
+  Future<void> _showAndFocusWindow() async {
+    if (!widget.enableNativePlugins) return;
+    await windowManager.setSkipTaskbar(false);
+    await windowManager.show();
+    if (await windowManager.isMinimized()) {
+      await windowManager.restore();
+    }
+    await windowManager.focus();
+  }
+
+  void _onControllerChanged() {
+    if (_controller.coreShutdownRequested && !_quitting) {
+      if (widget.onCoreShutdownExit != null) {
+        _quitting = true;
+        unawaited(widget.onCoreShutdownExit!());
+      } else {
+        unawaited(_quit());
+      }
+    }
   }
 
   /// 配置里开了「启动时自动连接」、当前账号也存了密码，就自己连上去。
@@ -101,7 +144,9 @@ class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
+      if (mounted &&
+          !_controller.coreDetected &&
+          !_controller.coreShutdownRequested) {
         _controller.connect();
       }
     });
@@ -109,8 +154,12 @@ class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener
 
   @override
   void dispose() {
-    trayManager.removeListener(this);
-    windowManager.removeListener(this);
+    _controller.removeListener(_onControllerChanged);
+    if (widget.enableNativePlugins) {
+      _lifecycleChannel.setMethodCallHandler(null);
+      trayManager.removeListener(this);
+      windowManager.removeListener(this);
+    }
     super.dispose();
   }
 
@@ -139,16 +188,14 @@ class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener
 
   @override
   void onTrayIconMouseDown() {
-    windowManager.show();
-    windowManager.focus();
+    unawaited(_showAndFocusWindow());
   }
 
   @override
   void onTrayMenuItemClick(MenuItem menuItem) {
     switch (menuItem.key) {
       case 'show':
-        windowManager.show();
-        windowManager.focus();
+        unawaited(_showAndFocusWindow());
       case 'connect':
         _controller.connect();
       case 'disconnect':
@@ -164,6 +211,7 @@ class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener
     final prevent = await windowManager.isPreventClose();
     if (!prevent) return;
     if (_controller.config.ui.minimizeToTray) {
+      await windowManager.setSkipTaskbar(true);
       await windowManager.hide();
     } else {
       await _quit();
@@ -171,6 +219,8 @@ class _DrcomRootState extends State<DrcomRoot> with TrayListener, WindowListener
   }
 
   Future<void> _quit() async {
+    if (_quitting) return;
+    _quitting = true;
     await windowManager.setPreventClose(false);
     await _controller.shutdown();
     await trayManager.destroy();
@@ -226,13 +276,19 @@ class _HudShellState extends State<_HudShell> {
   @override
   void initState() {
     super.initState();
+    _controller.addListener(_onControllerUpdate);
     _clock = TimerHandle(() {
       if (mounted) setState(() {});
     });
   }
 
+  void _onControllerUpdate() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _controller.removeListener(_onControllerUpdate);
     _clock?.cancel();
     super.dispose();
   }
@@ -409,6 +465,7 @@ class _HudShellState extends State<_HudShell> {
               stateColor: palette.stateColor(stateColorKey(_stateKey)),
               keepalivePhase: 0,
               clock: _clockLabel(),
+              coreShuttingDown: _controller.coreShutdownRequested,
             ),
             HudNav(
               active: _view,

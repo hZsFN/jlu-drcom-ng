@@ -519,16 +519,16 @@ class AppController:
             return True, "认证与协议设置已保存，将在下次登录时生效"
 
         if was_native != want_native:
-            if was_native and hasattr(engine, "shutdown_daemon"):
-                try:
-                    engine.shutdown_daemon()
-                except Exception:
-                    pass
             try:
                 engine.stop(reason=OfflineReason.USER_LOGOUT)
                 engine.join(2.5)
             except Exception:
                 pass
+            if was_native and hasattr(engine, "shutdown_daemon"):
+                try:
+                    engine.shutdown_daemon()
+                except Exception:
+                    pass
             if reconnect_if_needed:
                 return self.request_login()
             return True, "核心模式已切换，下次登录生效"
@@ -663,7 +663,10 @@ class AppController:
             self.last_advice = event.advice
             # A tray-menu quit is the user getting rid of the program, not a
             # failure to report back to them: the window is already closing.
-            deliberate = event.kind == "core_gone" and event.payload.get("exit_code") == 0
+            deliberate = event.kind == "core_gone" and (
+                bool((event.payload or {}).get("intentional"))
+                or (event.payload or {}).get("exit_code") == 0
+            )
             if not deliberate:
                 self.notifier.notify(
                     NotificationEvent(

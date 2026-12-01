@@ -47,6 +47,7 @@ set "TCFLAGS=/nologo /O2 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS"
 cl %TCFLAGS% md4.c md5.c sha1.c protocol.c engine.c tests\test_hash.c     /Fe:tests\test_hash.exe     || exit /b 1
 cl %TCFLAGS% md4.c md5.c sha1.c protocol.c engine.c tests\test_protocol.c /Fe:tests\test_protocol.exe || exit /b 1
 cl %TCFLAGS% md4.c md5.c sha1.c protocol.c engine.c tests\test_engine.c   /Fe:tests\test_engine.exe   || exit /b 1
+cl %TCFLAGS% tray.c tests\test_tray_lifecycle.c drcomd.res /Fe:tests\test_tray_lifecycle.exe || exit /b 1
 
 if /i not "%~1"=="test" (
     echo [build] done - run "build.bat test" to execute the suite
@@ -58,6 +59,8 @@ echo [build] running offline tests
 tests\test_hash.exe
 if errorlevel 1 exit /b 1
 tests\test_protocol.exe
+if errorlevel 1 exit /b 1
+tests\test_tray_lifecycle.exe
 if errorlevel 1 exit /b 1
 echo [build] engine test needs its mock server:
 echo         python tests\mock_server.py --port 51440 --duration 20

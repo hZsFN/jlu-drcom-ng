@@ -63,6 +63,93 @@ def test_deep_diagnosis_text_is_actionable() -> None:
     assert "处置建议" in text
 
 
+def test_reserved_advice_includes_winnat_remediation_without_contradiction() -> None:
+    diagnosis = diagnose_bind_error(61440, binding.WSAEACCES, deep=False)
+    joined = " ".join(diagnosis.advice)
+    assert "netsh int ipv4 set dynamicport udp start=49152 num=12000" in joined
+    assert "net stop winnat && net start winnat" in joined
+    assert "管理员" in joined
+    assert "重启电脑" in joined
+    assert "start=61440" not in joined
+    assert "不要再浪费时间" not in joined
+    diagnosis.to_text().encode("gbk")
+
+
+def test_deep_diagnosis_when_excludedportrange_covers_61440(monkeypatch) -> None:
+    scan = binding.PortScan(
+        start=61390,
+        end=61510,
+        blocked={p: binding.WSAEACCES for p in range(61400, 61500)},
+        free=[61390, 61500],
+    )
+    monkeypatch.setattr(binding, "IS_WINDOWS", True)
+    monkeypatch.setattr(binding, "scan_port_window", lambda *a, **k: scan)
+    monkeypatch.setattr(binding, "find_port_holders", lambda _p: [])
+    monkeypatch.setattr(binding, "detect_conflict_suspects", lambda: ["Windows 网络地址转换服务（Hyper-V/WSL/Docker 会触发）"])
+    monkeypatch.setattr(binding, "find_free_nearby", lambda *a, **k: [61500, 61399])
+    monkeypatch.setattr(binding, "read_excluded_port_ranges", lambda: [(61400, 61499)])
+
+    diagnosis = diagnose_bind_error(61440, binding.WSAEACCES, deep=True)
+    joined = " ".join(diagnosis.advice)
+    assert "excludedportrange" in joined
+    assert "[61400, 61499]" in joined
+    assert "netsh int ipv4 set dynamicport udp start=49152 num=12000" in joined
+    assert "net stop winnat && net start winnat" in joined
+    assert "管理员" in joined
+    assert "重启电脑" in joined
+    assert "不要再浪费时间" not in joined
+    diagnosis.to_text().encode("gbk")
+
+
+def test_deep_diagnosis_narrow_excludedportrange_not_misclassified_as_exclusive_app(monkeypatch) -> None:
+    scan = binding.PortScan(start=61430, end=61450, blocked={61440: binding.WSAEACCES}, free=[61439, 61441])
+    monkeypatch.setattr(binding, "IS_WINDOWS", True)
+    monkeypatch.setattr(binding, "scan_port_window", lambda *a, **k: scan)
+    monkeypatch.setattr(binding, "find_port_holders", lambda _p: ["PID 4（系统进程：WinNAT / 端口保留，通常看不到具体程序名）"])
+    monkeypatch.setattr(binding, "detect_conflict_suspects", lambda: [])
+    monkeypatch.setattr(binding, "find_free_nearby", lambda *a, **k: [61441])
+    monkeypatch.setattr(binding, "read_excluded_port_ranges", lambda: [(61440, 61440)])
+
+    diagnosis = diagnose_bind_error(61440, binding.WSAEACCES, deep=True)
+    joined = " ".join(diagnosis.advice)
+    assert "原版 Dr.COM" not in joined
+    assert "net stop winnat && net start winnat" in joined
+
+
+def test_read_excluded_port_ranges_parses_udp_and_asterisk(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_hidden(cmd, timeout=6.0):
+        calls.append(cmd)
+        return (
+            "\nProtocol udp Port Exclusion Ranges\n\n"
+            "Start Port    End Port\n"
+            "----------    --------\n"
+            "     49863       49962\n"
+            "     50000       50059     *\n"
+            "     61400       61499\n\n"
+            "* - Administered port exclusions.\n"
+        )
+
+    monkeypatch.setattr(binding, "IS_WINDOWS", True)
+    monkeypatch.setattr(binding, "_run_hidden", fake_run_hidden)
+    ranges = binding.read_excluded_port_ranges()
+    assert ranges == [(49863, 49962), (50000, 50059), (61400, 61499)]
+    assert len(calls) == 1
+    assert "protocol=udp" in calls[0]
+
+
+@pytest.mark.parametrize("port", [61440, 61441, 49200, 50000, 55000, 61000])
+def test_dynamic_port_avoid_range_never_covers_target_port(port: int) -> None:
+    start, num = binding.dynamic_port_avoid_range(port)
+    assert num >= 255
+    assert 1024 <= start <= 65535
+    assert start + num - 1 <= 65535
+    assert not (start <= port < start + num)
+    if port == 61440:
+        assert (start, num) == (49152, 12000)
+
+
 # --------------------------------------------------------------------------
 # probing
 # --------------------------------------------------------------------------

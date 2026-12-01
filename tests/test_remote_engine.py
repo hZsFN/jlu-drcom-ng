@@ -74,27 +74,43 @@ def main() -> int:
     bind_port = free_port()
     api_port = free_port()
 
-    # Use the real account/password from the user's config so the daemon can
-    # actually decrypt something; only the network endpoints are changed.
+    # Use the real account/password from the user's config if available, or
+    # generate a fresh DPAPI/Fernet-encrypted temp config via ConfigStore.
     real_config = Path(os.path.expandvars(r"%APPDATA%\JLU-DrCOM-NG\config.json"))
     if real_config.is_file():
         data = json.loads(real_config.read_text(encoding="utf-8"))
+        data["auth"]["server"] = "127.0.0.1"
+        data["auth"]["port"] = server_port
+        data["auth"]["bind_port"] = bind_port
+        data["auth"]["keepalive_interval"] = 0.8
+        data["auth"]["timeout_ms"] = 700
+        data["auth"]["post_login_delay"] = 0.05
+        data["reconnect"]["min_delay"] = 0.3
+        data["reconnect"]["max_delay"] = 1.0
+        config_file = workdir / "config.json"
+        config_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        cfg = build_config(config_file, server_port=server_port, bind_port=bind_port)
+        account = cfg.accounts[0]
     else:
-        print("FAIL: no config.json to borrow credentials from")
-        return 2
-    data["auth"]["server"] = "127.0.0.1"
-    data["auth"]["port"] = server_port
-    data["auth"]["bind_port"] = bind_port
-    data["auth"]["keepalive_interval"] = 0.8
-    data["auth"]["timeout_ms"] = 700
-    data["auth"]["post_login_delay"] = 0.05
-    data["reconnect"]["min_delay"] = 0.3
-    data["reconnect"]["max_delay"] = 1.0
-    config_file = workdir / "config.json"
-    config_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        from drcom.config import ConfigStore
 
-    cfg = build_config(config_file, server_port=server_port, bind_port=bind_port)
-    account = cfg.accounts[0]
+        store = ConfigStore(workdir)
+        acc = Account(account="2023000001", mac="AA:BB:CC:DD:EE:FF")
+        store.config.accounts = [acc]
+        store.config.active_account_id = acc.id
+        store.config.auth.server = "127.0.0.1"
+        store.config.auth.port = server_port
+        store.config.auth.bind_port = bind_port
+        store.config.auth.keepalive_interval = 0.8
+        store.config.auth.timeout_ms = 700
+        store.config.auth.post_login_delay = 0.05
+        store.config.reconnect.min_delay = 0.3
+        store.config.reconnect.max_delay = 1.0
+        store.set_password(acc.id, "mock-password")
+        store.save()
+        config_file = workdir / "config.json"
+        cfg = store.config
+        account = acc
     log = LogBus(log_dir=workdir / "logs", level="DEBUG")
 
     mock = subprocess.Popen(
@@ -145,6 +161,41 @@ def main() -> int:
         with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/health", timeout=2) as r:
             health = json.loads(r.read())
         check("state" in health, "daemon still answers after logout")
+        check(health.get("shutting_down") is False, "daemon /health reports shutting_down=false while running")
+
+        # An attached RemoteEngine (not owning _process) must see /shutdown as intentional.
+        attached_events: list = []
+        attached = RemoteEngine(
+            config=cfg, account=account, password="unused", log=log,
+            api_port=api_port, config_path=config_file,
+        )
+        attached.subscribe(attached_events.append)
+        attached.start(attach_only=True)
+        check(attached.is_running, "attached RemoteEngine connected to resident daemon")
+
+        from drcom.remote_engine import _read_core_token
+
+        headers = {}
+        token = _read_core_token(config_file)
+        if token:
+            headers["X-DrCOM-Token"] = token
+        urllib.request.urlopen(
+            urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/shutdown",
+                headers=headers,
+                method="POST",
+            ),
+            timeout=2,
+        ).read()
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not any(ev.kind == "core_gone" for ev in attached_events):
+            time.sleep(0.1)
+        attached.join(2.0)
+        gone = [ev for ev in attached_events if ev.kind == "core_gone"]
+        check(bool(gone) and gone[0].payload.get("intentional") is True,
+              "attached RemoteEngine received intentional core_gone on /shutdown")
+        flag_file = workdir / "core-shutdown.flag"
+        check(flag_file.is_file(), "core-shutdown.flag written on /shutdown")
 
     finally:
         try:

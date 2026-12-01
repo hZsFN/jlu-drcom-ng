@@ -321,6 +321,80 @@ def _try_fast_native_autostart(args) -> int | None:
         log.close()
 
 
+def _show_already_running_notice(message: str) -> None:
+    print(message, file=sys.stderr)
+    try:
+        import tkinter.messagebox
+
+        root = tkinter.Tk()
+        root.withdraw()
+        tkinter.messagebox.showinfo("DrCOM · 已在运行", message)
+        root.destroy()
+    except Exception:
+        pass
+
+
+def _acquire_or_wake_single_instance(
+    args,
+    *,
+    single_instance_cls=None,
+    wake_fn=None,
+    notify_fn=None,
+    sleep_fn=time.sleep,
+    wait_timeout: float = 1.5,
+):
+    """Acquire the single-instance lock, or wake the existing GUI quietly.
+
+    Returns ``(guard, exit_code)``.  When ``exit_code`` is not ``None``, the
+    caller should exit immediately with that code (e.g. ``0`` after waking an
+    existing UI window, or ``0`` when a background ``--autostart`` launch sees
+    a live instance).
+    """
+    if getattr(args, "no_single_instance", False):
+        return None, None
+
+    if single_instance_cls is None or wake_fn is None:
+        from drcom.single_instance import SingleInstance, wake_existing_instance
+
+        if single_instance_cls is None:
+            single_instance_cls = SingleInstance
+        if wake_fn is None:
+            wake_fn = wake_existing_instance
+
+    if notify_fn is None:
+        notify_fn = _show_already_running_notice
+
+    guard = single_instance_cls()
+    if guard.acquire():
+        return guard, None
+
+    # Minimised / autostart launches must never steal focus or pop up a modal
+    # dialog when another instance is already running.
+    if getattr(args, "autostart", False) or getattr(args, "minimized", False):
+        print("DrCOM 客户端已在后台运行，跳过重复的最小化启动。", file=sys.stderr)
+        return None, 0
+
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    while True:
+        if wake_fn():
+            print("已唤醒正在运行的 DrCOM 窗口。", file=sys.stderr)
+            return None, 0
+        if time.monotonic() >= deadline:
+            break
+        sleep_fn(0.05)
+        if guard.acquire():
+            return guard, None
+
+    message = (
+        "DrCOM 客户端已经在运行了。\n\n"
+        "重复启动会争抢本地 61440 端口，第二个实例必然绑定失败，\n"
+        "所以这里直接退出，避免出现看不懂的端口错误。\n\n"
+        "请检查系统托盘 / 任务栏里已有的窗口。"
+    )
+    notify_fn(message)
+    return None, 3
+
+
 def main(argv: list[str] | None = None) -> int:
     _raise_priority()
     _force_utf8_console()
@@ -344,37 +418,32 @@ def main(argv: list[str] | None = None) -> int:
         return _run_watchdog(argv, args)
 
     # --- single instance -------------------------------------------------
-    guard = None
-    if not args.no_single_instance:
-        from drcom.single_instance import SingleInstance
+    guard, single_rc = _acquire_or_wake_single_instance(args)
+    if single_rc is not None:
+        return single_rc
 
-        guard = SingleInstance()
-        if not guard.acquire():
-            message = (
-                "DrCOM 客户端已经在运行了。\n\n"
-                "重复启动会争抢本地 61440 端口，第二个实例必然绑定失败，\n"
-                "所以这里直接退出，避免出现看不懂的端口错误。\n\n"
-                "请检查系统托盘 / 任务栏里已有的窗口。"
-            )
-            print(message, file=sys.stderr)
-            try:
-                import tkinter.messagebox
-
-                root = tkinter.Tk()
-                root.withdraw()
-                tkinter.messagebox.showinfo("DrCOM · 已在运行", message)
-                root.destroy()
-            except Exception:
-                pass
-            return 3
-
+    wake_listener = None
     try:
         fast_rc = _try_fast_native_autostart(args)
         if fast_rc is not None:
             return fast_rc
 
         from drcom.controller import AppController
+        from drcom.single_instance import InstanceWakeListener
         from drcom.ui import run_gui
+
+        wake_state: dict = {"pending": False, "handler": None}
+
+        def _on_external_wake() -> None:
+            handler = wake_state.get("handler")
+            if callable(handler):
+                handler()
+            else:
+                wake_state["pending"] = True
+
+        if not args.no_single_instance:
+            wake_listener = InstanceWakeListener(_on_external_wake)
+            wake_listener.start()
 
         controller = AppController(data_dir=args.data_dir, log_level=args.log_level)
         # The native core owns the tray icon when it is in use, so it has to
@@ -389,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
             web=args.web,
             port=args.port,
             enable_tray=not args.no_tray,
+            wake_state=wake_state,
+            on_before_exit=(wake_listener.stop if wake_listener is not None else None),
         )
         return 0
     except KeyboardInterrupt:
@@ -408,6 +479,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 1
     finally:
+        if wake_listener is not None:
+            wake_listener.stop()
         if guard is not None:
             guard.release()
 

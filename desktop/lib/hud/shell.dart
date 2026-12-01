@@ -17,12 +17,14 @@ class HudHeader extends StatelessWidget {
     required this.stateColor,
     required this.keepalivePhase,
     required this.clock,
+    this.coreShuttingDown = false,
   });
 
   final String stateLabel;
   final Color stateColor;
   final double keepalivePhase;
   final String clock;
+  final bool coreShuttingDown;
 
   @override
   Widget build(BuildContext context) {
@@ -78,7 +80,7 @@ class HudHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 7),
                 Text(
-                  stateLabel,
+                  coreShuttingDown ? '核心已退出' : stateLabel,
                   style: mono.copyWith(color: stateColor, fontSize: HudMetrics.sizeLabel),
                 ),
               ],

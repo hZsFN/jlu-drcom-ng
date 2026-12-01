@@ -34,6 +34,16 @@ void tray_request_quit(tray_t *t);
 /* Remove icon and free resources (call on the same thread after tray_run_loop). */
 void tray_destroy(tray_t *t);
 
+/* Try to wake and bring forward an already-running UI window without spawning
+ * a duplicate process.  Returns 1 if an existing UI was signaled/restored,
+ * 0 if no live UI instance was found. */
+int tray_wake_existing_ui(void);
+
+/* Testable variant allowing isolated event names and optional window scan. */
+int tray_wake_existing_ui_with(const wchar_t *global_event,
+                               const wchar_t *local_event,
+                               int allow_window_scan);
+
 #ifdef __cplusplus
 }
 #endif

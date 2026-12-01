@@ -60,11 +60,15 @@ def app(controller, monkeypatch):
     monkeypatch.setattr(type(controller), "start_background", lambda self: None)
 
     instance = ui_app.DrcomApp(controller, enable_tray=False)
-    # Long enough that a test which does not finish the shutdown cannot have its
-    # watchdog fire into the next test.
+    # Stand the quit-watchdog thread down on fixture teardown so a test that
+    # exercises _quit() without awaiting _finish_quit() cannot fire os._exit(0)
+    # 60 seconds later into a completely different test file.
     instance.quit_watchdog_seconds = 60.0
     instance.page = FakePage()
-    return instance
+    try:
+        yield instance
+    finally:
+        instance._exit_now.set()
 
 
 @pytest.fixture

@@ -43,4 +43,25 @@ void main() {
     }
     expect(hudViews.length, 5);
   });
+
+  testWidgets('原生核心主动退出时头部展示提示', (WidgetTester tester) async {
+    final HudPalette palette = HudPalette.standard;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HudThemeScope(
+          palette: palette,
+          child: Scaffold(
+            body: HudHeader(
+              stateLabel: '在线',
+              stateColor: palette.green,
+              keepalivePhase: 0.5,
+              clock: '12:00:00',
+              coreShuttingDown: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('核心已退出'), findsOneWidget);
+  });
 }

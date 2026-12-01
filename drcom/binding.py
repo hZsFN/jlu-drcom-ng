@@ -5,11 +5,16 @@ Motivation (spec section 6.1): on this machine the client once died with
     bind failed. Error code: 10013
 
 ``10013`` is ``WSAEACCES`` — *permission denied* — not ``10048``
-(``WSAEADDRINUSE``, "port already in use").  The cause was Clash Verge's TUN
-mode grabbing a random block of *system-reserved* ports (61064–63040) that
-happened to cover 61440.  Those exclusions do **not** show up in
-``netsh int ipv4 show excludedportrange``, and running as administrator does
-not help.
+(``WSAEADDRINUSE``, "port already in use").  On Windows this has two distinct
+reservation-style causes plus exclusive-socket binds:
+
+* Clash Verge / VPN TUN drivers grabbing a block of ports (61064-63040) that
+  do **not** show up in ``netsh int ipv4 show excludedportrange``, where
+  running the client as administrator does not help;
+* Windows Hyper-V / WinNAT reserving ``excludedportrange`` blocks (e.g.
+  61400-61499) inside the UDP dynamic port range, which **do** show up in
+  ``netsh`` and require changing ``dynamicport`` away from 61440 **and**
+  restarting ``winnat`` as administrator to release immediately.
 
 So this module:
 
@@ -18,7 +23,7 @@ So this module:
 * names the usual suspects that are actually running;
 * tries to heal: exclusive-address mode, retry, alternate bind address, and
   (opt-in) an alternate source port;
-* returns a concrete, clickable instruction list for the user.
+* returns a concrete, non-contradictory instruction list for the user.
 """
 
 from __future__ import annotations
@@ -425,11 +430,11 @@ def _parse_linux_reserved_ports(raw: str) -> list[tuple[int, int]]:
 
 
 def read_excluded_port_ranges() -> list[tuple[int, int]]:
-    """Parse system excluded/reserved port ranges.
+    """Parse system excluded/reserved UDP port ranges.
 
-    Note: on Windows this reads ``netsh int ipv4 show excludedportrange``
-    (advisory; TUN ranges do not appear there).  On Linux this reads
-    ``/proc/sys/net/ipv4/ip_local_reserved_ports``.
+    Note: on Windows this reads ``netsh int ipv4 show excludedportrange
+    protocol=udp`` (advisory; TUN ranges do not appear there).  On Linux this
+    reads ``/proc/sys/net/ipv4/ip_local_reserved_ports``.
     """
     if not IS_WINDOWS:
         try:
@@ -438,17 +443,40 @@ def read_excluded_port_ranges() -> list[tuple[int, int]]:
             return []
         return _parse_linux_reserved_ports(raw)
     ranges: list[tuple[int, int]] = []
-    for proto in ("udp", "tcp"):
-        out = _run_hidden(
-            ["netsh", "int", "ipv4", "show", "excludedportrange", f"protocol={proto}"]
-        )
-        for line in out.splitlines():
-            match = re.match(r"\s*(\d+)\s+(\d+)\s*$", line)
-            if match:
-                lo, hi = int(match.group(1)), int(match.group(2))
-                if 0 < lo <= hi <= 65535:
-                    ranges.append((lo, hi))
+    out = _run_hidden(
+        ["netsh", "int", "ipv4", "show", "excludedportrange", "protocol=udp"]
+    )
+    for line in out.splitlines():
+        match = re.match(r"\s*(\d+)\s+(\d+)(?:\s+\*)?\s*$", line)
+        if match:
+            lo, hi = int(match.group(1)), int(match.group(2))
+            if 0 < lo <= hi <= 65535 and (lo, hi) not in ranges:
+                ranges.append((lo, hi))
     return ranges
+
+
+def dynamic_port_avoid_range(port: int) -> tuple[int, int]:
+    """Return ``(start, num)`` for ``netsh int ipv4 set dynamicport udp`` avoiding *port*."""
+    if port < 49152 or port > 61151:
+        return (49152, 12000)  # 49152-61151, avoids 61440
+    if port >= 50176:
+        return (49152, port - 49152)
+    return (port + 100, min(12000, 65535 - (port + 100) + 1))
+
+
+def windows_reserved_port_remediation(port: int = 61440) -> str:
+    """Return complete Administrator remediation steps for Windows excludedportrange."""
+    start, num = dynamic_port_avoid_range(port)
+    end = start + num - 1
+    return (
+        f"请以管理员身份打开命令提示符（CMD）依次执行（先将 UDP 动态端口范围改到 {start}-{end} "
+        f"以避开 {port}，再重启 winnat 服务立即释放已保留区间）：\n"
+        f"  netsh int ipv4 set dynamicport udp start={start} num={num}\n"
+        f"  net stop winnat && net start winnat\n"
+        f"（仅改 dynamicport 不重启 winnat 不会立即释放已被 Hyper-V/WinNAT 占用的区间；"
+        f"若在旧版 PowerShell 中执行，请将 net stop winnat 与 net start winnat 分两行运行；"
+        f"若重启 winnat 后仍被 Hyper-V 占用未释放，请重启电脑使新动态端口范围生效。）"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -462,8 +490,9 @@ def _classify(code: int) -> tuple[str, str, str]:
             f"端口被独占（错误码 {WSAEACCES} = WSAEACCES，权限拒绝）",
             "注意：这不是「端口已被占用」（那是 10048）。在 Windows 上 10013 有两种成因，"
             "本程序会在下面实测区分：\n"
-            "  (a) 端口落在 Windows 的**排除端口区间（excluded port range）** 里 —— "
-            "代理/VPN 的 TUN 模式、WSL、Hyper-V、Docker、安卓模拟器启动时会随机圈占大段端口；\n"
+            "  (a) 端口落在 Windows 的**排除端口区间（excluded port range）**里 —— "
+            "Hyper-V / WSL / Docker（WinNAT 服务）会占用动态端口范围内的区段（可在 netsh 中查到），"
+            "代理/VPN 的 TUN 模式与安卓模拟器也会在驱动层随机圈占大段端口（通常不显示在 netsh 中）；\n"
             "  (b) **另一个程序以独占方式绑定了这个端口** —— Windows 的独占绑定会让后续 "
             "SO_REUSEADDR 绑定返回 10013 而不是 10048，最常见的就是原版 Dr.COM 客户端还在后台运行。",
         )
@@ -506,6 +535,7 @@ def diagnose_bind_error(
     kind, headline, explanation = _classify(code)
     diagnosis = BindDiagnosis(port=port, errno=code, kind=kind, headline=headline, explanation=explanation)
 
+    excluded_covering: list[tuple[int, int]] = []
     if deep and kind in (BindKind.RESERVED, BindKind.IN_USE, BindKind.UNKNOWN):
         scan = scan_port_window(port, radius=400, address=address)
         diagnosis.blocked_range = scan.range_containing(port)
@@ -518,13 +548,15 @@ def diagnose_bind_error(
             diagnosis.holders = find_port_holders(port)
         diagnosis.suspects = detect_conflict_suspects()
         diagnosis.free_alternatives = find_free_nearby(port, limit=8)
+        if kind == BindKind.RESERVED and IS_WINDOWS:
+            excluded_covering = [r for r in read_excluded_port_ranges() if r[0] <= port <= r[1]]
 
     # --- advice ------------------------------------------------------
-    # Which of the two 10013 causes is it?  A wide contiguous blocked block
-    # means a TUN-created exclusion range; one or two blocked ports with a
-    # named holder means somebody bound it exclusively.
+    # Which of the 10013 causes is it?  A Windows excludedportrange entry or a
+    # wide contiguous blocked block means a reserved range; one or two blocked
+    # ports with a named holder (not in excludedportrange) means exclusive bind.
     range_span = (diagnosis.blocked_range[1] - diagnosis.blocked_range[0] + 1) if diagnosis.blocked_range else 0
-    held_exclusively = bool(diagnosis.holders) and range_span <= 3
+    held_exclusively = bool(diagnosis.holders) and range_span <= 3 and not excluded_covering
 
     advice: list[str] = []
     if kind == BindKind.RESERVED and held_exclusively:
@@ -545,31 +577,51 @@ def diagnose_bind_error(
             "所以错误码本身不足以区分原因 —— 本程序用实测端口扫描来区分。"
         )
     elif kind == BindKind.RESERVED:
-        if diagnosis.blocked_range:
-            lo, hi = diagnosis.blocked_range
+        if excluded_covering:
+            excl_lo, excl_hi = excluded_covering[0]
             advice.append(
-                f"61440 落在实测被阻断的区间 [{lo}, {hi}]（{range_span} 个端口）；"
-                "这种大段连续保留通常由 TUN/VPN 适配器创建。"
+                f"UDP {port} 落在 Windows 系统保留区间（excludedportrange）[{excl_lo}, {excl_hi}] 内，"
+                "通常由 Hyper-V / WSL / Docker 的 WinNAT 服务分配。"
+            )
+            advice.append(windows_reserved_port_remediation(port))
+            advice.append(
+                "其它同类嫌疑程序（Clash Verge / mihomo TUN、蒲公英 VPN、Android 模拟器）"
+                "如在运行也可先退出后点「重试」。"
+            )
+        else:
+            if diagnosis.blocked_range:
+                lo, hi = diagnosis.blocked_range
+                advice.append(
+                    f"{port} 落在实测被阻断的区间 [{lo}, {hi}]（{range_span} 个端口）；"
+                    "这种大段连续保留通常由 TUN/VPN 适配器或 Windows 端口保留（WinNAT/Hyper-V）创建。"
+                )
+            advice.append(
+                "如果是 Clash Verge / mihomo 的 TUN 模式导致（此类占用通常不出现在 netsh excludedportrange 中）："
+                "先完全退出 Clash（不是只关代理开关，要退出程序），再启动本程序完成认证，"
+                "最后重新打开 Clash —— 后启动的一方会自动避开已被占用的端口。"
+            )
+            advice.append(
+                f"如果必须保持 Clash 常驻：在 Clash Verge 的 TUN 设置里把 TUN 关闭，"
+                f"改用系统代理模式；或在 mihomo 配置里用 tun.exclude-ports / "
+                f"「保留端口」设置把 {port} 排除。"
+            )
+            advice.append(
+                f"如果是 Hyper-V / WSL / Docker（WinNAT）导致的系统保留区间（可用 "
+                f"`netsh int ipv4 show excludedportrange protocol=udp` 确认）："
+                + windows_reserved_port_remediation(port)
+            )
+            advice.append(
+                "其它同类嫌疑程序（蒲公英 VPN、WSL/Hyper-V、Docker Desktop、Android 模拟器）"
+                "也可能占用保留端口，可逐个退出后点「重试」。"
             )
         advice.append(
-            "最有效的办法：先完全退出 Clash Verge / mihomo（不是只关代理开关，要退出程序），"
-            "再启动本程序完成认证，最后重新打开 Clash —— 后启动的一方会自动避开已被占用的端口。"
-        )
-        advice.append(
-            "如果必须保持 Clash 常驻：在 Clash Verge 的 TUN 设置里把 TUN 关闭，"
-            "改用系统代理模式；或在 mihomo 配置里用 tun.exclude-ports / "
-            "「保留端口」设置把 61440 排除。"
-        )
-        advice.append(
-            "其它同类嫌疑程序（蒲公英 VPN、WSL/Hyper-V、Docker Desktop、Android 模拟器）"
-            "也可能做同样的保留，可逐个退出后点「重试」。"
-        )
-        advice.append(
-            "本程序还支持「备选源端口」自愈：勾选后会在 61440 被占用时改用邻近空闲端口尝试认证"
+            f"本程序还支持「备选源端口」自愈：勾选后会在 {port} 被占用时改用邻近空闲端口尝试认证"
             "（多数 Dr.COM 服务器按报文源端口回包，因此通常可用；若失败请关闭此选项）。"
         )
         advice.append(
-            "「用管理员身份运行」和「net stop winnat」对本问题无效 —— 请不要再浪费时间尝试。"
+            f"直接「以管理员身份运行本程序」对绕过端口保留无效（程序自身提权无法突破系统/驱动保留）；"
+            f"此外，若占用来自 Clash/VPN 的 TUN 驱动，或未先将动态端口范围避开 {port} 而仅执行 "
+            "`net stop winnat`，单靠重启 `winnat` 同样无效。"
         )
     elif kind == BindKind.IN_USE:
         if IS_WINDOWS:

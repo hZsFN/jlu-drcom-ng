@@ -123,19 +123,26 @@ Get-NetUDPEndpoint -LocalPort 61440 -ErrorAction SilentlyContinue
 | `10049` | 地址不属于本机 | 「设置」里钉死的绑定地址已经失效（换了网络） | 改成自动 / 0.0.0.0 |
 | `10047` | 协议族不支持 | 极少见，一般是环境异常 | 重启机器 |
 
-**10013 的两个成因必须分开看**，因为修法完全相反：
+**10013 的成因必须分开看**，因为修法完全不同：
 
-1. **落在系统保留区间。** Windows 会把一部分端口留给「动态端口」，普通程序绑不上。
-   查当前保留区间（需管理员）：
-   ```powershell
+1. **落在 Windows 系统保留区间（`excludedportrange`，常见于 Hyper-V / WSL / Docker 的 WinNAT 服务）。**
+   Windows 会把 UDP 动态端口范围里的一部分连续端口（例如 `61400-61499`）划进系统排除区间，普通程序绑不上。
+   先查看当前 UDP 保留区间：
+   ```cmd
    netsh int ipv4 show excludedportrange protocol=udp
    ```
-   如果 61440 在某个区间里，要么把区间挪开，要么临时用管理员放开这个端口：
-   ```powershell
-   netsh int ipv4 set dynamicport udp start=61440 num=1
+   如果 `61440` 落在某个区间里，需要**以管理员身份打开命令提示符（CMD）**，先将 UDP 动态端口范围改到避开 `61440`（例如 `49152-61151`），再重启 `winnat` 服务立刻释放已保留区间：
+   ```cmd
+   netsh int ipv4 set dynamicport udp start=49152 num=12000
+   net stop winnat && net start winnat
    ```
-2. **被安全软件独占拦截。** 某些「网络加速」「安全卫士」会用独占方式占端口，
-   表现同样是 10013。把客户端加入白名单，或临时退出该软件验证。
+   > **为什么两条命令必须一起执行？** 当 Hyper-V / WinNAT 已经把 `61400-61499` 加入 `excludedportrange` 后，**仅修改 `dynamicport` 不会立刻释放已保留区间**，必须通过 `net stop winnat && net start winnat` 重启 `winnat` 才能马上生效；反过来，只重启 `winnat` 而不先把动态端口范围避开 `61440`，之后仍会重新占到 `61440`。
+   >
+   > 若在旧版 Windows PowerShell 5.1 中执行（不支持 `&&`），请把 `net stop winnat` 和 `net start winnat` 分两行运行。如果重启 `winnat` 后再次查询仍被 Hyper-V 占用未释放，请**重启电脑**使新的动态端口范围在启动阶段生效。
+2. **代理/VPN 的 TUN 模式占用（通常不出现在 `netsh` 列表里）。**
+   例如 Clash Verge / mihomo 的 TUN 模式会在驱动层保留大段端口。此时「直接以管理员身份运行本程序」和单靠 `net stop winnat` 都无效；请先**完全退出** Clash（不是只关代理开关）、启动本程序完成认证后再重新打开 Clash，或在 TUN 配置里将 `61440` 加入排除端口（`tun.exclude-ports`）。
+3. **被安全软件或其它程序独占拦截。**
+   某些「网络加速」「安全卫士」或后台未退出的原版 Dr.COM 客户端会用独占方式占端口，在 Windows 上同样返回 `10013`。把客户端加入白名单，或退出占用软件重试。
 
 客户端自己会做实测而不是猜：它扫描 61440 附近 200 个端口，看失败是「孤立的一个
 点」还是「一整段连续区间」，并尝试找出占用进程——「端口诊断」按钮展示的就是这份
@@ -267,13 +274,13 @@ Stop-Process -Name JLU-DrCOM-NG -ErrorAction SilentlyContinue
 | 操作 | 标准用户 | 说明 |
 |------|----------|------|
 | 认证、保活、关窗口 | ✅ | 全程不需要提权 |
-| 绑定 UDP 61440 | ✅ | 只要不在保留区间 |
+| 绑定 UDP 61440 | ✅ | 只要不在保留区间（直接以管理员身份运行本程序无法绕过端口保留） |
 | 注册/删除开机自启计划任务 | ✅ | 当前用户的任务，无需提权 |
 | 写注册表 `HKCU\...\Run` | ✅ | 当前用户 hive |
 | 读系统保留端口区间 | ⚠️ 视策略 | 读不到时自检标「跳过」 |
 | 读防火墙配置 | ❌ | 需要管理员；自检标「跳过」 |
 | 改路由表 / 禁用网卡 | ❌ | 需要管理员，客户端不会尝试 |
-| 改 `netsh int ipv4 set dynamicport` | ❌ | 需要管理员，只给出命令让你自己执行 |
+| 改 `netsh int ipv4 set dynamicport` 并重启 `winnat` | ❌ | 需要管理员终端，只给出完整命令让你自己执行 |
 
 设计原则：**能自己做的自己做，做不了的给出准确命令**，绝不假装做成功了。
 

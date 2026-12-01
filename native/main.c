@@ -9,6 +9,7 @@
 #include "engine.h"
 #include "config.h"
 #include "tray.h"
+#include "lifecycle.h"
 
 #ifndef DRCOMD_VERSION
 #define DRCOMD_VERSION "2.2.2"
@@ -53,10 +54,14 @@ static int           g_verbose = 0;
 static int           g_stdout_ok = -1;
 static engine_t     *g_engine = NULL;
 static plat_atomic_t g_reconnecting = 0;
+static plat_atomic_t g_shutdown_reason = DRCOM_SHUTDOWN_NONE;
+static plat_atomic_t g_shutdown_flag_written = 0;
+static int           g_api_port = 61441;
 
 static char g_gui_path[1024];
 static char g_config_path[1024];
 static char g_token_path[1024];
+static char g_shutdown_flag_path[1024];
 static char g_api_token[65];
 
 typedef struct {
@@ -324,8 +329,21 @@ static int reload_full_config(engine_t *e, char *err, size_t errcap)
     return 0;
 }
 
-static void request_stop_all(void)
+static void record_intentional_shutdown(int reason)
 {
+    if (reason == DRCOM_SHUTDOWN_NONE) return;
+    if (plat_atomic_load(&g_shutdown_reason) == DRCOM_SHUTDOWN_NONE) {
+        plat_atomic_store(&g_shutdown_reason, reason);
+    }
+    if (plat_atomic_xchg(&g_shutdown_flag_written, 1) == 0 && g_shutdown_flag_path[0]) {
+        drcom_write_shutdown_flag(g_shutdown_flag_path, reason, g_api_port,
+                                  drcom_current_pid(), plat_wall_seconds());
+    }
+}
+
+static void request_stop_all(int reason)
+{
+    record_intentional_shutdown(reason);
     plat_atomic_store(&g_stop, 1);
     plat_event_set(&g_stop_evt);
 #ifdef _WIN32
@@ -337,9 +355,13 @@ static void request_stop_all(void)
 #ifdef _WIN32
 static int launch_gui(void)
 {
-    WCHAR candidate[MAX_PATH];
+    if (tray_wake_existing_ui()) {
+        return 1;
+    }
+
+    WCHAR candidates[4][MAX_PATH];
     WCHAR self[MAX_PATH];
-    const WCHAR *paths[2];
+    const WCHAR *paths[5];
     WCHAR given[MAX_PATH];
     int count = 0;
 
@@ -355,8 +377,16 @@ static int launch_gui(void)
         WCHAR *slash = wcsrchr(self, L'\\');
         if (slash) {
             *slash = L'\0';
-            if (swprintf(candidate, ARRAYSIZE(candidate), L"%s\\..\\JLU-DrCOM-NG.exe", self) > 0) {
-                paths[count++] = candidate;
+            static const WCHAR *const rels[4] = {
+                L"%s\\..\\JLU-DrCOM-NG.exe",
+                L"%s\\JLU-DrCOM-NG.exe",
+                L"%s\\..\\jlu_drcom_app.exe",
+                L"%s\\jlu_drcom_app.exe"
+            };
+            for (int i = 0; i < 4; i++) {
+                if (swprintf(candidates[i], ARRAYSIZE(candidates[i]), rels[i], self) > 0) {
+                    paths[count++] = candidates[i];
+                }
             }
         }
     }
@@ -411,7 +441,7 @@ static void tray_on_reconnect(void *ctx)
 static void tray_on_quit(void *ctx)
 {
     (void)ctx;
-    request_stop_all();
+    request_stop_all(DRCOM_SHUTDOWN_TRAY_QUIT);
 }
 #endif
 
@@ -501,16 +531,22 @@ static void build_status_json(engine_t *e, char *out, size_t cap)
         }
     }
 
+    long sd_reason_code = plat_atomic_load(&g_shutdown_reason);
+    int shutting_down = (sd_reason_code != DRCOM_SHUTDOWN_NONE || plat_atomic_load(&g_stop) != 0);
+    const char *sd_reason = drcom_shutdown_reason_name((int)sd_reason_code);
+
     snprintf(out, cap,
              "{\"app\":\"JLU-DrCOM-NG\",\"core\":\"native\",\"version\":\"%s\","
-             "\"state\":\"%s\",\"online\":%s,\"ip\":\"%s\",\"account\":\"%s\","
+             "\"pid\":%lu,\"state\":\"%s\",\"online\":%s,\"ip\":\"%s\",\"account\":\"%s\","
              "\"server\":\"%s\",\"uptime_seconds\":%.1f,"
              "\"session_id\":%llu,\"online_since\":%.0f,"
              "\"traffic_if_index\":%u,\"traffic_rx_base\":%llu,\"traffic_tx_base\":%llu,"
              "\"session_rx\":%llu,\"session_tx\":%llu,"
              "\"last_reason\":\"%s\",\"consecutive_failures\":%d,"
+             "\"shutting_down\":%s,\"shutdown_reason\":\"%s\","
              "\"timestamp\":%.0f}",
              DRCOMD_VERSION,
+             drcom_current_pid(),
              state_name(engine_get_state(e)),
              is_online ? "true" : "false",
              ip, acc_esc, srv_esc,
@@ -524,6 +560,8 @@ static void build_status_json(engine_t *e, char *out, size_t cap)
              (unsigned long long)session_tx,
              reason_name(engine_get_reason(e)),
              engine_get_consecutive_failures(e),
+             shutting_down ? "true" : "false",
+             sd_reason,
              plat_wall_seconds());
 }
 
@@ -593,16 +631,7 @@ static char *build_logs_json(uint64_t since_seq)
 static void init_token_path(const char *config_path)
 {
     if (g_token_path[0]) return;
-    snprintf(g_token_path, sizeof g_token_path, "%s", config_path);
-    char *sep1 = strrchr(g_token_path, '\\');
-    char *sep2 = strrchr(g_token_path, '/');
-    char *sep = sep1 > sep2 ? sep1 : sep2;
-    if (sep) {
-        snprintf(sep + 1, sizeof g_token_path - (size_t)(sep + 1 - g_token_path),
-                 "core-token.txt");
-    } else {
-        snprintf(g_token_path, sizeof g_token_path, "core-token.txt");
-    }
+    drcom_sidecar_path(config_path, "core-token.txt", g_token_path, sizeof g_token_path);
 }
 
 static int init_api_token(const char *config_path)
@@ -852,9 +881,12 @@ static void handle_client(plat_socket_t s, engine_t *e)
             build_status_json(e, body, sizeof body);
             http_reply(s, 200, body, "application/json");
         } else if (strcmp(path, "/health") == 0) {
-            snprintf(body, sizeof body, "{\"online\":%s,\"state\":\"%s\"}",
+            int shutting_down = (plat_atomic_load(&g_shutdown_reason) != DRCOM_SHUTDOWN_NONE ||
+                                 plat_atomic_load(&g_stop) != 0);
+            snprintf(body, sizeof body, "{\"online\":%s,\"state\":\"%s\",\"shutting_down\":%s}",
                      engine_is_online(e) ? "true" : "false",
-                     state_name(engine_get_state(e)));
+                     state_name(engine_get_state(e)),
+                     shutting_down ? "true" : "false");
             http_reply(s, 200, body, "application/json");
         } else if (strcmp(path, "/logs") == 0) {
             if (!token_header_ok(req, hdr_len)) {
@@ -935,8 +967,9 @@ static void handle_client(plat_socket_t s, engine_t *e)
                 http_reply(s, 200, body, "application/json");
             }
         } else if (strcmp(path, "/shutdown") == 0) {
+            record_intentional_shutdown(DRCOM_SHUTDOWN_API);
             http_reply(s, 200, "{\"ok\":true}", "application/json");
-            request_stop_all();
+            request_stop_all(DRCOM_SHUTDOWN_API);
         } else {
             http_reply(s, 404, "{\"error\":\"unknown route\"}", "application/json");
         }
@@ -1020,13 +1053,14 @@ api_thread(void *arg)
 static BOOL WINAPI ctrl_handler(DWORD type)
 {
     (void)type;
-    request_stop_all();
+    request_stop_all(DRCOM_SHUTDOWN_SIGNAL);
     return TRUE;
 }
 #else
 static void sig_handler(int sig)
 {
     (void)sig;
+    plat_atomic_store(&g_shutdown_reason, DRCOM_SHUTDOWN_SIGNAL);
     plat_atomic_store(&g_stop, 1);
 }
 #endif
@@ -1124,6 +1158,13 @@ static int run_drcomd(int argc, char **argv)
     }
     if (once) cfg.reconnect_enabled = 0;
 
+    g_api_port = api_port;
+    plat_atomic_store(&g_shutdown_reason, DRCOM_SHUTDOWN_NONE);
+    plat_atomic_store(&g_shutdown_flag_written, 0);
+    drcom_sidecar_path(g_config_path, "core-shutdown.flag",
+                       g_shutdown_flag_path, sizeof g_shutdown_flag_path);
+    drcom_clear_shutdown_flag(g_shutdown_flag_path);
+
     if (plat_event_create(&g_stop_evt) != 0) return 4;
 
 #ifdef _WIN32
@@ -1197,6 +1238,9 @@ static int run_drcomd(int argc, char **argv)
     }
 
     printf("正在退出…\n");
+    if (plat_atomic_load(&g_shutdown_reason) != DRCOM_SHUTDOWN_NONE) {
+        record_intentional_shutdown((int)plat_atomic_load(&g_shutdown_reason));
+    }
     plat_atomic_store(&g_stop, 1);
     plat_event_set(&g_stop_evt);
 #ifdef _WIN32

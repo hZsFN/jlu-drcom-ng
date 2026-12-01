@@ -13,7 +13,7 @@ Summary:        Jilin University Dr.COM campus network client (HUD GUI + native 
 
 License:        AGPL-3.0-only
 URL:            https://github.com/hZsFN/jlu-drcom-ng
-Requires:       openssl-libs, iproute
+Requires:       openssl-libs, ca-certificates, iproute
 
 %description
 JLU DrCOM NG campus network authenticator for Jilin University with HUD UI,

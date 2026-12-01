@@ -105,6 +105,37 @@ def test_a_reserved_port_is_a_failure_with_the_fix(controller, quiet_probes, mon
     assert "dynamicport" in reserved.advice or "sysctl" in reserved.advice
 
 
+def test_windows_reserved_port_advice_avoids_61440_and_restarts_winnat(controller, quiet_probes, monkeypatch) -> None:
+    from drcom import binding, selfcheck
+
+    monkeypatch.setattr(selfcheck, "IS_WINDOWS", True)
+    monkeypatch.setattr(binding, "read_excluded_port_ranges", lambda: [(61400, 61499)])
+    report = selfcheck.run_self_check(controller)
+    reserved = report.of("reserved")
+    assert reserved is not None
+    assert reserved.status == "fail"
+    assert "61400-61499" in reserved.detail
+    assert "netsh int ipv4 set dynamicport udp start=49152 num=12000" in reserved.advice
+    assert "net stop winnat && net start winnat" in reserved.advice
+    assert "start=61440" not in reserved.advice
+    assert "管理员" in reserved.advice
+    assert "重启电脑" in reserved.advice
+    reserved.to_line().encode("gbk")
+
+
+def test_linux_reserved_port_advice_mentions_sysctl(controller, quiet_probes, monkeypatch) -> None:
+    from drcom import binding, selfcheck
+
+    monkeypatch.setattr(selfcheck, "IS_WINDOWS", False)
+    monkeypatch.setattr(binding, "read_excluded_port_ranges", lambda: [(61000, 62000)])
+    report = selfcheck.run_self_check(controller)
+    reserved = report.of("reserved")
+    assert reserved is not None
+    assert reserved.status == "fail"
+    assert "sysctl" in reserved.advice
+    assert "winnat" not in reserved.advice
+
+
 def test_a_blocked_port_reports_alternatives(controller, quiet_probes, monkeypatch) -> None:
     from drcom import binding
 
@@ -160,3 +191,7 @@ def test_the_guide_is_readable_from_a_source_checkout() -> None:
     assert "常见故障排障指南" in text
     assert "10013" in text, "端口错误的两个成因必须写进去"
     assert "0x0B" in text, "错误码表必须写进去"
+    assert "netsh int ipv4 set dynamicport udp start=49152 num=12000" in text
+    assert "net stop winnat && net start winnat" in text
+    assert "start=61440 num=1" not in text
+    assert "重启电脑" in text

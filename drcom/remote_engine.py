@@ -216,6 +216,9 @@ class RemoteEngine:
         self._announced_reason = ""
         self._fresh_login_requested = False
         self._seen_first_status = False
+        self._started_at = time.time()
+        self._core_pid: int | None = None
+        self._core_is_gone = False
 
     # -- interface parity with AuthEngine --------------------------------
     @property
@@ -258,6 +261,9 @@ class RemoteEngine:
                 self.reconnect()
             return
         self._stop.clear()
+        self._started_at = time.time()
+        self._core_pid = None
+        self._core_is_gone = False
         was_up = False
         if attach_only:
             if not daemon_is_up(self.api_port):
@@ -310,9 +316,10 @@ class RemoteEngine:
     def stop(self, *, reason: OfflineReason = OfflineReason.USER_LOGOUT) -> None:
         """Stop the session but leave the daemon resident."""
         self._stop.set()
-        _request(
-            self.api_port, "/logout", method="POST", timeout=6.0, config_path=self.config_path
-        )
+        if not getattr(self, "_core_is_gone", False):
+            _request(
+                self.api_port, "/logout", method="POST", timeout=6.0, config_path=self.config_path
+            )
         self.reason = reason
         if self.state == EngineState.ONLINE:
             self.state = EngineState.STOPPED
@@ -425,10 +432,77 @@ class RemoteEngine:
 
     def shutdown_daemon(self) -> None:
         """Ask the resident core to exit."""
-        _request(
-            self.api_port, "/shutdown", method="POST", timeout=2.0, config_path=self.config_path
-        )
+        self._stop.set()
+        if not getattr(self, "_core_is_gone", False):
+            _request(
+                self.api_port, "/shutdown", method="POST", timeout=2.0, config_path=self.config_path
+            )
         self._close_daemon_log()
+
+    def _shutdown_flag_path(self) -> Path | None:
+        if self.config_path is None:
+            return None
+        return self.config_path.parent / "core-shutdown.flag"
+
+    def _read_shutdown_flag(self) -> dict | None:
+        path = self._shutdown_flag_path()
+        if path is None or not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or not data.get("intentional"):
+            return None
+        flag_pid = data.get("pid")
+        core_pid = getattr(self, "_core_pid", None)
+        if core_pid is not None and flag_pid is not None:
+            try:
+                if int(flag_pid) != int(core_pid):
+                    return None
+            except (TypeError, ValueError):
+                pass
+        ts = data.get("timestamp")
+        if ts is not None:
+            try:
+                if float(ts) < getattr(self, "_started_at", 0.0) - 2.0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        return data
+
+    def _emit_core_gone(
+        self,
+        *,
+        exit_code: int | None,
+        intentional: bool,
+        shutdown_reason: str = "",
+    ) -> None:
+        self._core_is_gone = True
+        if self.is_online:
+            stats = getattr(self, "stats", None)
+            if stats is not None:
+                stats.close_session(drop=(not intentional))
+        self.online_since = None
+        self.state = EngineState.FATAL
+        if exit_code == 0 or shutdown_reason == "tray_quit":
+            detail = "drcomd 从托盘菜单退出。"
+        elif intentional:
+            detail = f"drcomd 主动退出（{shutdown_reason or 'shutdown'}）。"
+        elif exit_code is not None:
+            detail = f"drcomd 异常退出（退出码 {exit_code}）。"
+        else:
+            detail = "drcomd 已退出。"
+        self._emit(
+            "core_gone",
+            "原生核心已退出",
+            detail=detail,
+            payload={
+                "exit_code": exit_code,
+                "intentional": intentional,
+                "shutdown_reason": shutdown_reason,
+            },
+        )
 
     # -- polling ---------------------------------------------------------
     def _poll_loop(self) -> None:
@@ -436,21 +510,28 @@ class RemoteEngine:
             payload = _request(self.api_port, "/status")
             if payload is None:
                 exit_code = self._daemon_exit_code()
-                if self.is_online:
-                    stats = getattr(self, "stats", None)
-                    if stats is not None:
-                        stats.close_session(drop=(exit_code != 0))
-                self.online_since = None
-                self.state = EngineState.FATAL
-                self._emit(
-                    "core_gone",
-                    "原生核心已退出",
-                    detail=(
-                        "drcomd 从托盘菜单退出。" if exit_code == 0
-                        else f"drcomd 异常退出（退出码 {exit_code}）。" if exit_code is not None
-                        else "drcomd 已退出。"
-                    ),
-                    payload={"exit_code": exit_code},
+                if exit_code is None and self._process is not None:
+                    wait_fn = getattr(self._process, "wait", None)
+                    if callable(wait_fn):
+                        try:
+                            exit_code = wait_fn(timeout=1.0)
+                        except Exception:
+                            exit_code = self._daemon_exit_code()
+                flag = self._read_shutdown_flag()
+                intentional = bool(flag and flag.get("intentional")) or (exit_code == 0)
+                reason = str((flag or {}).get("reason") or ("tray_quit" if exit_code == 0 else ""))
+                self._emit_core_gone(
+                    exit_code=exit_code,
+                    intentional=intentional,
+                    shutdown_reason=reason,
+                )
+                return
+            if payload.get("shutting_down"):
+                reason = str(payload.get("shutdown_reason") or "tray_quit")
+                self._emit_core_gone(
+                    exit_code=0,
+                    intentional=True,
+                    shutdown_reason=reason,
                 )
                 return
             self._apply(payload)
@@ -497,6 +578,9 @@ class RemoteEngine:
                 return default
 
         session_id = _safe_int(payload.get("session_id"), 0)
+        pid_val = _safe_int(payload.get("pid"), 0)
+        if pid_val > 0:
+            self._core_pid = pid_val
         online_since_epoch = _safe_float(payload.get("online_since"), 0.0)
         if_index = _safe_int(payload.get("traffic_if_index"), 0)
         rx_base = _safe_int(payload.get("traffic_rx_base"), -1)

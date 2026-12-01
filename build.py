@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -180,6 +181,8 @@ def build(*, onefile: bool = False, name: str = "JLU-DrCOM-NG", console: bool = 
     # control with an icon is constructed.  Static analysis cannot see those.
     for package in ("flet", "flet_desktop", "PIL"):
         arguments += ["--collect-data", package]
+    if importlib.util.find_spec("certifi") is not None:
+        arguments += ["--hidden-import", "certifi", "--collect-data", "certifi"]
     if sys.platform == "linux":
         arguments += ["--collect-submodules", "dbus_fast"]
 

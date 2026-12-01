@@ -9,12 +9,17 @@ a port error.
 from __future__ import annotations
 
 import os
+import select
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
+from typing import Callable
 
 __all__ = [
+    "InstanceWakeListener",
     "SingleInstance",
     "autostart_command",
     "disable_autostart",
@@ -22,11 +27,15 @@ __all__ = [
     "is_autostart_enabled",
     "open_in_file_manager",
     "open_url",
+    "wake_existing_instance",
 ]
 
 IS_WINDOWS = sys.platform == "win32"
 
 _MUTEX_NAME = "Global\\JLU-DrCOM-NG-SingleInstance"
+_WAKE_EVENT_NAME = "Global\\JLU-DrCOM-NG-WakeUI"
+_WAKE_EVENT_LOCAL_NAME = "Local\\JLU-DrCOM-NG-WakeUI"
+_WAKE_WINDOW_MESSAGE = "JLU-DrCOM-NG-WakeUI"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE = "JLU-DrCOM-NG"
 _DESKTOP_FILE = "jlu-drcom-ng.desktop"
@@ -162,6 +171,350 @@ def _pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+def _posix_wake_path(lock_path: Path | None = None) -> Path:
+    if lock_path is not None:
+        return Path(lock_path).with_suffix(".sock")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        candidate = Path(runtime_dir)
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+            return candidate / "jlu-drcom-ng.sock"
+    return Path(tempfile.gettempdir()) / "jlu-drcom-ng.sock"
+
+
+def _win32_kernel32():
+    import ctypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CreateEventW.restype = ctypes.c_void_p
+    k32.OpenEventW.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_wchar_p]
+    k32.OpenEventW.restype = ctypes.c_void_p
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.SetEvent.restype = ctypes.c_int
+    k32.WaitForMultipleObjects.argtypes = [
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    k32.WaitForMultipleObjects.restype = ctypes.c_uint
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32
+
+
+def _wake_windows_window() -> bool:
+    """Find and bring forward an existing Flet/Flutter DrCOM UI window."""
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+    user32.EnumWindows.argtypes = [enum_cb_t, ctypes.c_ssize_t]
+    user32.EnumWindows.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint
+    user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint]
+    user32.AllowSetForegroundWindow.restype = ctypes.c_int
+    user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
+    user32.RegisterWindowMessageW.restype = ctypes.c_uint
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.PostMessageW.restype = ctypes.c_int
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_int
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_int
+
+    matches: list[tuple[int, int]] = []
+    cls_buf = ctypes.create_unicode_buffer(128)
+    title_buf = ctypes.create_unicode_buffer(256)
+
+    @enum_cb_t
+    def _cb(hwnd, _lparam):
+        if user32.GetClassNameW(hwnd, cls_buf, 128) <= 0:
+            return 1
+        if cls_buf.value != "FLUTTER_RUNNER_WIN32_WINDOW":
+            return 1
+        if user32.GetWindowTextW(hwnd, title_buf, 256) <= 0:
+            return 1
+        title = title_buf.value
+        if title.startswith("JLU DrCOM") or title == "jlu_drcom_app":
+            pid = ctypes.c_uint(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            matches.append((int(hwnd), int(pid.value)))
+            return 0
+        return 1
+
+    user32.EnumWindows(_cb, 0)
+    if not matches:
+        return False
+
+    hwnd, pid = matches[0]
+    if pid:
+        user32.AllowSetForegroundWindow(pid)
+    wm_wake = user32.RegisterWindowMessageW(_WAKE_WINDOW_MESSAGE)
+    if wm_wake:
+        user32.PostMessageW(hwnd, wm_wake, 0, 0)
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def wake_existing_instance(
+    *,
+    event_name: str | None = None,
+    socket_path: Path | None = None,
+    restore_window: bool = True,
+) -> bool:
+    """Signal an already-running UI instance to show/focus its window."""
+    if IS_WINDOWS:
+        EVENT_MODIFY_STATE = 0x0002
+        k32 = _win32_kernel32()
+        candidates = (
+            [event_name]
+            if event_name is not None
+            else [_WAKE_EVENT_NAME, _WAKE_EVENT_LOCAL_NAME]
+        )
+        woken = False
+        for cand in candidates:
+            if not cand:
+                continue
+            handle = k32.OpenEventW(EVENT_MODIFY_STATE, 0, cand)
+            if handle:
+                try:
+                    if k32.SetEvent(handle):
+                        woken = True
+                finally:
+                    k32.CloseHandle(handle)
+                break
+        restored = _wake_windows_window() if restore_window else False
+        return bool(woken or restored)
+
+    target = Path(socket_path) if socket_path is not None else _posix_wake_path()
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None or not target.exists():
+        return False
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.6)
+        sock.connect(str(target))
+        sock.sendall(b"SHOW\n")
+        try:
+            sock.recv(16)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class InstanceWakeListener:
+    """Background wake listener owned by the primary GUI process."""
+
+    def __init__(
+        self,
+        on_wake: Callable[[], None],
+        *,
+        event_name: str | None = None,
+        socket_path: Path | None = None,
+    ) -> None:
+        self.on_wake = on_wake
+        self.event_name = event_name
+        self.socket_path = Path(socket_path) if socket_path is not None else None
+        self._thread: threading.Thread | None = None
+        self._stopped = threading.Event()
+        self._win_wake_handle = None
+        self._win_stop_handle = None
+        self._posix_sock: socket.socket | None = None
+        self._posix_sock_path: Path | None = None
+        self._posix_pipe_r: int | None = None
+        self._posix_pipe_w: int | None = None
+
+    def start(self) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        self._stopped.clear()
+        if IS_WINDOWS:
+            return self._start_windows()
+        return self._start_posix()
+
+    def _invoke(self) -> None:
+        try:
+            self.on_wake()
+        except Exception:
+            pass
+
+    def _start_windows(self) -> bool:
+        import ctypes
+
+        k32 = _win32_kernel32()
+        candidates = (
+            [self.event_name]
+            if self.event_name is not None
+            else [_WAKE_EVENT_NAME, _WAKE_EVENT_LOCAL_NAME]
+        )
+        wake_h = None
+        for cand in candidates:
+            if not cand:
+                continue
+            wake_h = k32.CreateEventW(None, 0, 0, cand)
+            if wake_h:
+                break
+        if not wake_h:
+            return False
+        stop_h = k32.CreateEventW(None, 1, 0, None)
+        if not stop_h:
+            k32.CloseHandle(wake_h)
+            return False
+
+        self._win_wake_handle = wake_h
+        self._win_stop_handle = stop_h
+
+        def _loop() -> None:
+            WAIT_OBJECT_0 = 0
+            INFINITE = 0xFFFFFFFF
+            handles = (ctypes.c_void_p * 2)(stop_h, wake_h)
+            while not self._stopped.is_set():
+                rc = k32.WaitForMultipleObjects(2, handles, 0, INFINITE)
+                if rc == WAIT_OBJECT_0 + 1:
+                    self._invoke()
+                else:
+                    break
+
+        self._thread = threading.Thread(target=_loop, name="drcom-wake-listener", daemon=True)
+        self._thread.start()
+        return True
+
+    def _start_posix(self) -> bool:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            return False
+        path = self.socket_path or _posix_wake_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+        srv = socket.socket(af_unix, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(path))
+            os.chmod(path, 0o600)
+            srv.listen(4)
+            srv.setblocking(False)
+        except OSError:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            return False
+
+        r_fd, w_fd = os.pipe()
+        self._posix_sock = srv
+        self._posix_sock_path = path
+        self._posix_pipe_r = r_fd
+        self._posix_pipe_w = w_fd
+
+        def _loop() -> None:
+            while not self._stopped.is_set():
+                try:
+                    readable, _, _ = select.select([srv, r_fd], [], [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if r_fd in readable or self._stopped.is_set():
+                    break
+                if srv in readable:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        continue
+                    try:
+                        conn.settimeout(0.5)
+                        data = conn.recv(64)
+                        if b"SHOW" in data or not data:
+                            conn.sendall(b"OK\n")
+                            self._invoke()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+
+        self._thread = threading.Thread(target=_loop, name="drcom-wake-listener", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if IS_WINDOWS:
+            if self._win_stop_handle:
+                try:
+                    _win32_kernel32().SetEvent(self._win_stop_handle)
+                except Exception:
+                    pass
+        else:
+            if self._posix_pipe_w is not None:
+                try:
+                    os.write(self._posix_pipe_w, b"x")
+                except OSError:
+                    pass
+
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+        self._thread = None
+
+        if IS_WINDOWS:
+            k32 = _win32_kernel32()
+            for attr in ("_win_wake_handle", "_win_stop_handle"):
+                handle = getattr(self, attr)
+                if handle:
+                    try:
+                        k32.CloseHandle(handle)
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
+        else:
+            if self._posix_sock is not None:
+                try:
+                    self._posix_sock.close()
+                except OSError:
+                    pass
+                self._posix_sock = None
+            for attr in ("_posix_pipe_r", "_posix_pipe_w"):
+                fd = getattr(self, attr)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    setattr(self, attr, None)
+            if self._posix_sock_path is not None:
+                try:
+                    self._posix_sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._posix_sock_path = None
 
 
 # --------------------------------------------------------------------------

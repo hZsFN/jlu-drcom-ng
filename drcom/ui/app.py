@@ -77,10 +77,13 @@ class DrcomApp:
         *,
         minimized: bool = False,
         enable_tray: bool = True,
+        on_before_exit: Callable[[], None] | None = None,
     ) -> None:
         self.controller = controller
         self.minimized = minimized
         self.enable_tray = enable_tray
+        self._on_before_exit = on_before_exit
+        self._before_exit_done = False
         #: Set once shutdown has finished, so the quit watchdog can stand down.
         self._exit_now = threading.Event()
 
@@ -356,6 +359,13 @@ class DrcomApp:
 
         if self.enable_tray:
             self._setup_tray()
+
+        if self._quit_requested.is_set():
+            self._quit()
+            return
+        if self._show_requested.is_set():
+            self._show_requested.clear()
+            self.minimized = False
 
         # Hiding the window and authenticating are independent decisions.  They
         # used to share an if/elif, so launching minimised -- which is exactly
@@ -2241,6 +2251,7 @@ class DrcomApp:
             "界面已关闭，认证由 drcomd 核心继续；重新打开客户端即可接回当前会话。"
         )
         self.relaunch_wanted = False
+        self._run_before_exit()
         self._exit_now.clear()
         threading.Thread(
             target=self._force_exit_after,
@@ -2539,6 +2550,13 @@ class DrcomApp:
     def _on_controller_event(self, event: ControllerEvent) -> None:
         # Called from worker threads — only enqueue.
         if self.page is None:
+            if event.kind == "engine" and event.engine_event is not None:
+                inner = event.engine_event
+                if inner.kind == "core_gone":
+                    payload = inner.payload or {}
+                    if bool(payload.get("intentional")) or payload.get("exit_code") == 0:
+                        self._quit()
+                        return
             # Released window: nothing drains the queue, so the tray icon is the
             # only channel left.  Keep it truthful instead of letting events
             # pile up in a queue no one will ever read.
@@ -2649,8 +2667,10 @@ class DrcomApp:
         when that fails close *without* the stop marker so a watchdog can bring
         the program back.
         """
-        exit_code = (inner.payload or {}).get("exit_code")
-        if exit_code == 0:
+        payload = inner.payload or {}
+        exit_code = payload.get("exit_code")
+        intentional = bool(payload.get("intentional")) or exit_code == 0
+        if intentional:
             self._flash("原生核心已从托盘退出，客户端一并关闭。", True)
             self._quit()
             return
@@ -3005,6 +3025,17 @@ class DrcomApp:
         except Exception:
             pass
 
+    def _run_before_exit(self) -> None:
+        if getattr(self, "_before_exit_done", False):
+            return
+        self._before_exit_done = True
+        cb = getattr(self, "_on_before_exit", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
     def shutdown_from_main_thread(self) -> None:
         """Quit cleanly when no window exists and the loop is still running.
 
@@ -3013,6 +3044,7 @@ class DrcomApp:
         release.  Calling it on the main thread lets ``run_gui`` return normally
         instead.
         """
+        self._run_before_exit()
         try:
             self.controller.stats.checkpoint(force=True)
         except Exception:
@@ -3057,6 +3089,7 @@ class DrcomApp:
             except Exception:
                 pass
 
+        self._run_before_exit()
         if self._tray is not None:
             self._tray.stop()
             self._tray = None
@@ -3156,9 +3189,23 @@ def run_gui(
     web: bool = False,
     port: int = 0,
     enable_tray: bool = True,
+    wake_state: dict | None = None,
+    on_before_exit: Callable[[], None] | None = None,
 ) -> None:
     """Start the Flet app (desktop window, or a local web view with ``web``)."""
-    app = DrcomApp(controller, minimized=minimized, enable_tray=enable_tray)
+    if wake_state and wake_state.get("pending"):
+        minimized = False
+    app = DrcomApp(
+        controller,
+        minimized=minimized,
+        enable_tray=enable_tray,
+        on_before_exit=on_before_exit,
+    )
+    if wake_state is not None:
+        wake_state["handler"] = app._tray_show
+        if wake_state.get("pending"):
+            wake_state["pending"] = False
+            app._tray_show()
 
     def target(page: ft.Page) -> None:
         page.run_task(app.main, page)

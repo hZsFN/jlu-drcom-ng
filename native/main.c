@@ -12,7 +12,7 @@
 #include "lifecycle.h"
 
 #ifndef DRCOMD_VERSION
-#define DRCOMD_VERSION "2.2.2"
+#define DRCOMD_VERSION "2.3.0"
 #endif
 
 #ifdef _WIN32

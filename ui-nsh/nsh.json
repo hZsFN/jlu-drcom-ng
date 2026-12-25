@@ -1,0 +1,30 @@
+{
+  "name": "JLU-DrCOM-NG",
+  "id": "io.github.hzsfn.jlu-drcom-ng",
+  "version": "3.0.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "appearance": "dark",
+  "icon": "../assets/app.ico",
+  "singleInstance": true,
+  "theme": "./theme.json",
+  "window": {
+    "title": "JLU DrCOM NG · 吉林大学校园网认证",
+    "defaultSize": {
+      "width": 1120,
+      "height": 780
+    },
+    "minSize": {
+      "width": 960,
+      "height": 680
+    }
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "assets": [
+    "assets/drcomd.exe",
+    "assets/troubleshooting.md"
+  ]
+}

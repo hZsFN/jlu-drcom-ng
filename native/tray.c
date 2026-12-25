@@ -44,7 +44,19 @@ struct tray {
     tray_reconnect_fn on_reconnect;
     tray_quit_fn on_quit;
     void *ctx;
+    ULONGLONG last_show_tick;
 };
+
+static void fire_show(tray_t *t)
+{
+    if (!t || !t->on_show) return;
+    ULONGLONG now = GetTickCount64();
+    if (t->last_show_tick != 0 && (now - t->last_show_tick) < 600ULL) {
+        return;
+    }
+    t->last_show_tick = now;
+    t->on_show(t->ctx);
+}
 
 static tray_t *g_tray = NULL;
 
@@ -171,7 +183,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UINT event = LOWORD(lp);
             if (event == 0) event = (UINT)lp;
             if (event == WM_LBUTTONUP || event == NIN_SELECT || event == NIN_KEYSELECT) {
-                if (t->on_show) t->on_show(t->ctx);
+                fire_show(t);
             } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
                 show_menu(t);
             }
@@ -181,7 +193,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if (!t) break;
         switch (LOWORD(wp)) {
-        case CMD_SHOW:      if (t->on_show) t->on_show(t->ctx); break;
+        case CMD_SHOW:      fire_show(t); break;
         case CMD_RECONNECT: if (t->on_reconnect) t->on_reconnect(t->ctx); break;
         case CMD_QUIT:      if (t->on_quit) t->on_quit(t->ctx); break;
         default: break;
@@ -316,37 +328,22 @@ static BOOL CALLBACK enum_ui_window_cb(HWND hwnd, LPARAM lp)
     WCHAR cls[128] = {0};
     WCHAR title[256] = {0};
 
-    if (!GetClassNameW(hwnd, cls, (int)ARRAYSIZE(cls))) return TRUE;
-    if (wcscmp(cls, L"FLUTTER_RUNNER_WIN32_WINDOW") != 0) return TRUE;
+    if (!IsWindowVisible(hwnd) && !IsIconic(hwnd)) return TRUE;
+    if (GetClassNameW(hwnd, cls, (int)ARRAYSIZE(cls)) &&
+        wcscmp(cls, L"DrcomdTrayWindow") == 0) {
+        return TRUE;
+    }
     if (!GetWindowTextW(hwnd, title, (int)ARRAYSIZE(title))) return TRUE;
 
     if (wcsncmp(title, L"JLU DrCOM", 9) == 0 || wcscmp(title, L"jlu_drcom_app") == 0) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId()) return TRUE;
         m->hwnd = hwnd;
         m->pid = pid;
         return FALSE;
     }
     return TRUE;
-}
-
-static int single_instance_mutex_held(void)
-{
-    static const WCHAR *const names[] = {
-        L"Global\\JLU-DrCOM-NG-SingleInstance",
-        L"Local\\JLU-DrCOM-NG-SingleInstance"
-    };
-    for (size_t i = 0; i < ARRAYSIZE(names); i++) {
-        HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, names[i]);
-        if (h) {
-            CloseHandle(h);
-            return 1;
-        }
-        if (GetLastError() == ERROR_ACCESS_DENIED) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static void restore_ui_window(const ui_window_match_t *m)
@@ -393,7 +390,7 @@ int tray_wake_existing_ui_with(const wchar_t *global_event,
         return 1;
     }
 
-    if (allow_window_scan && match.hwnd && single_instance_mutex_held()) {
+    if (allow_window_scan && match.hwnd) {
         restore_ui_window(&match);
         return 1;
     }

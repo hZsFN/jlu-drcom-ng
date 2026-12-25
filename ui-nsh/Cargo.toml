@@ -1,0 +1,44 @@
+[package]
+name = "nsh-app-ui-nsh"
+version = "3.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.11.0"
+nsh-base = "0.11.0"
+env_logger = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.23"
+chrono = "0.4"
+sha2 = "0.11"
+regex = "1"
+getrandom = "0.2"
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "net"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[dev-dependencies]
+nsh-engine = "0.11.0"
+nsh-testing = "0.11.0"

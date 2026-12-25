@@ -1,0 +1,5 @@
+.nsh/
+target/
+assets/drcomd.exe
+assets/drcomd
+*.res

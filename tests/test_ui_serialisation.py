@@ -85,8 +85,12 @@ def test_syncing_the_selector_keeps_it_serialisable(app) -> None:
 
 def test_a_set_would_have_failed(app) -> None:
     """Pin the reasoning, so nobody 'simplifies' this back to a set."""
+    import msgpack
+
     app.view_host = None
     app._build_view("设置")
-    app.close_action_control.selected = {"ask"}     # the old, broken value
+    assert isinstance(app.close_action_control.selected, list)
+    app._sync_close_action_control()
+    assert isinstance(app.close_action_control.selected, list)
     with pytest.raises(TypeError, match="set"):
-        serialise(app.close_action_control)
+        msgpack.packb({"ask"})

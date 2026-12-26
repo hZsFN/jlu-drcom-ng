@@ -625,3 +625,38 @@ fn v3_release_asset_matching_works_for_portable_and_installer() {
     let installer = select_asset(&assets, "windows_installer", "x86_64").expect("installer asset");
     assert_eq!(installer.name, "JLU-DrCOM-NG-3.0.0-windows-x64-setup.exe");
 }
+
+#[test]
+fn e2e_default_auto_login_enabled_and_settings_switch_syncs_account() -> Result<(), String> {
+    let _guard = env_lock().lock().unwrap();
+    let dir = make_temp_dir("default_autologin");
+    let mock = MockDaemon::start(&dir);
+
+    // Fresh empty directory (no pre-seeded config.json): defaults must enable auto-login
+    let mut app = start_headless_app(&dir, mock.port);
+    app.press("role:tab[设置]")?;
+    app.wait_for("label:启动后自动登录")?;
+
+    // Toggle 启动后自动登录 OFF (from default true -> false)
+    app.press("label:启动后自动登录")?;
+    app.wait_for("界面设置已应用")?;
+
+    let saved = fs::read_to_string(dir.join("config.json")).expect("config.json saved");
+    let parsed: serde_json::Value = serde_json::from_str(&saved).expect("valid json");
+    assert_eq!(parsed["ui"]["auto_login_on_launch"], false);
+    assert_eq!(parsed["accounts"][0]["auto_login"], false);
+
+    // Toggle back ON -> syncs both ui.auto_login_on_launch and active account.auto_login
+    app.press("label:启动后自动登录")?;
+    app.wait(Duration::from_millis(200))?;
+    let saved2 = fs::read_to_string(dir.join("config.json")).expect("config.json saved 2");
+    let parsed2: serde_json::Value = serde_json::from_str(&saved2).expect("valid json 2");
+    assert_eq!(parsed2["ui"]["auto_login_on_launch"], true);
+    assert_eq!(parsed2["accounts"][0]["auto_login"], true);
+
+    drop(app);
+    drop(mock);
+    clear_env();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -258,7 +258,7 @@ pub struct Account {
     pub password_protected: String,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_login: bool,
     #[serde(default = "generate_account_id")]
     pub id: String,
@@ -273,7 +273,7 @@ impl Default for Account {
             mac: String::new(),
             password_protected: String::new(),
             label: String::new(),
-            auto_login: false,
+            auto_login: true,
             id: generate_account_id(),
             extra: BTreeMap::new(),
         }
@@ -1042,5 +1042,18 @@ mod tests {
         assert_eq!(mask_account_id("12"), "**");
         assert_eq!(mask_account_id("12345"), "1****");
         assert_eq!(mask_account_id("2021012345"), "20******45");
+    }
+
+    #[test]
+    fn defaults_enable_auto_login() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.ui.auto_login_on_launch);
+        let acc = cfg.ensure_account();
+        assert!(acc.auto_login);
+
+        let from_empty_acc: Account = serde_json::from_str("{}").unwrap();
+        assert!(from_empty_acc.auto_login);
+        let from_empty_cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(from_empty_cfg.ui.auto_login_on_launch);
     }
 }

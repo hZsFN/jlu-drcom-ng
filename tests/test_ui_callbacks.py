@@ -28,10 +28,12 @@ def guarded(controller, monkeypatch):
     import drcom.ui.app as ui_app
 
     opened: list[str] = []
+    opened_urls: list[str] = []
     autostart: list[bool] = []
     scans: list[str] = []
 
     monkeypatch.setattr(single_instance, "open_in_file_manager", lambda path: opened.append(str(path)))
+    monkeypatch.setattr(single_instance, "open_url", lambda url: opened_urls.append(str(url)))
 
     # A headless test has no mounted page, so `control.update()` raises by
     # design.  Record the calls instead of letting them fail: the point here is
@@ -64,6 +66,7 @@ def guarded(controller, monkeypatch):
     monkeypatch.setattr(ui_app, "tray_available", lambda: False)
 
     controller.opened_files = opened
+    controller.opened_urls = opened_urls
     controller.autostart_calls = autostart
     return controller
 

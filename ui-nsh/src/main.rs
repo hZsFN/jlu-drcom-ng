@@ -9,6 +9,46 @@ use nsh_platform_macos as platform;
 #[cfg(target_os = "windows")]
 use nsh_platform_windows as platform;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CliFlags {
+    autostart: bool,
+    minimized: bool,
+    no_tray: bool,
+    no_single_instance: bool,
+    has_data_dir_arg: bool,
+}
+
+impl CliFlags {
+    fn start_minimized(&self) -> bool {
+        self.autostart || self.minimized
+    }
+}
+
+fn parse_cli_flags(args: &[String]) -> CliFlags {
+    let mut flags = CliFlags::default();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--autostart" => flags.autostart = true,
+            "--minimized" => flags.minimized = true,
+            "--no-tray" => flags.no_tray = true,
+            "--no-single-instance" => flags.no_single_instance = true,
+            "--data-dir" => {
+                flags.has_data_dir_arg = true;
+                let _ = iter.next();
+            }
+            "--api-port" => {
+                let _ = iter.next();
+            }
+            other if other.starts_with("--data-dir=") => {
+                flags.has_data_dir_arg = true;
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
 #[cfg(target_os = "windows")]
 mod single_instance {
     use std::ffi::c_void;
@@ -87,8 +127,8 @@ mod single_instance {
     }
 
     /// Returns `Some(guard)` if we are the primary instance, or `None` if an existing
-    /// instance was woken and this process should exit cleanly with code 0.
-    pub fn acquire_or_wake() -> Option<Guard> {
+    /// instance is already running (restoring & focusing its window only when `wake_existing`).
+    pub fn acquire_or_wake(wake_existing: bool) -> Option<Guard> {
         let name: Vec<u16> = "Local\\JLU-DrCOM-NG-NSH-SingleInstance\0"
             .encode_utf16()
             .collect();
@@ -98,21 +138,23 @@ mod single_instance {
         }
         let last_err = unsafe { GetLastError() };
         if last_err == ERROR_ALREADY_EXISTS {
-            let mut m = Match {
-                hwnd: ptr::null_mut(),
-                pid: 0,
-                self_pid: unsafe { GetCurrentProcessId() },
-            };
-            unsafe { EnumWindows(enum_cb, (&mut m as *mut Match) as Lparam) };
-            if !m.hwnd.is_null() {
-                unsafe {
-                    AllowSetForegroundWindow(m.pid);
-                    if IsIconic(m.hwnd) != 0 {
-                        ShowWindow(m.hwnd, SW_RESTORE);
-                    } else {
-                        ShowWindow(m.hwnd, SW_SHOW);
+            if wake_existing {
+                let mut m = Match {
+                    hwnd: ptr::null_mut(),
+                    pid: 0,
+                    self_pid: unsafe { GetCurrentProcessId() },
+                };
+                unsafe { EnumWindows(enum_cb, (&mut m as *mut Match) as Lparam) };
+                if !m.hwnd.is_null() {
+                    unsafe {
+                        AllowSetForegroundWindow(m.pid);
+                        if IsIconic(m.hwnd) != 0 {
+                            ShowWindow(m.hwnd, SW_RESTORE);
+                        } else {
+                            ShowWindow(m.hwnd, SW_SHOW);
+                        }
+                        SetForegroundWindow(m.hwnd);
                     }
-                    SetForegroundWindow(m.hwnd);
                 }
             }
             unsafe { CloseHandle(handle) };
@@ -121,15 +163,8 @@ mod single_instance {
         Some(Guard(handle))
     }
 
-    pub fn should_enforce() -> bool {
-        let args: Vec<String> = std::env::args().collect();
-        if args.iter().any(|a| a == "--no-single-instance") {
-            return false;
-        }
-        if args
-            .iter()
-            .any(|a| a == "--data-dir" || a.starts_with("--data-dir="))
-        {
+    pub fn should_enforce(flags: &super::CliFlags) -> bool {
+        if flags.no_single_instance || flags.has_data_dir_arg {
             return false;
         }
         if let Ok(d) = std::env::var("DRCOM_DATA_DIR")
@@ -141,12 +176,51 @@ mod single_instance {
     }
 }
 
+/// Fast headless tray-only boot for `--autostart` / `--minimized` on Windows.
+/// Returns `true` when `drcomd.exe` is already running or was launched cleanly,
+/// meaning the GUI window should NOT be created at all.
+#[cfg(target_os = "windows")]
+fn try_boot_tray_only() -> bool {
+    use nsh_app_ui_nsh::backend::config::{ConfigStore, default_data_dir, resolve_api_port};
+    use nsh_app_ui_nsh::backend::daemon;
+
+    let data_dir = default_data_dir();
+    let api_port = resolve_api_port(daemon::DEFAULT_API_PORT);
+    let mut cfg_store = ConfigStore::new(&data_dir);
+    let cfg = cfg_store.load();
+
+    if !cfg.auth.native_core {
+        return false;
+    }
+    if daemon::daemon_is_up(api_port) {
+        return true;
+    }
+    if daemon::daemon_path().is_none() {
+        return false;
+    }
+
+    let want_auto_login = cfg.ui.auto_login_on_launch
+        && cfg
+            .active_account()
+            .is_some_and(|a| a.auto_login && a.has_password());
+    let start_idle = !want_auto_login;
+
+    match daemon::spawn_daemon_with_mode(&cfg_store.config_path, api_port, true, start_idle) {
+        Ok(_child) => true,
+        Err(_) => false,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
     env_logger::init();
+    let args: Vec<String> = std::env::args().collect();
+    let flags = parse_cli_flags(&args);
+    let start_minimized = flags.start_minimized();
+
     #[cfg(target_os = "windows")]
-    let _instance_guard = if single_instance::should_enforce() {
-        match single_instance::acquire_or_wake() {
+    let _instance_guard = if single_instance::should_enforce(&flags) {
+        match single_instance::acquire_or_wake(!start_minimized) {
             Some(g) => Some(g),
             None => return std::process::ExitCode::SUCCESS,
         }
@@ -154,6 +228,12 @@ fn main() -> std::process::ExitCode {
         None
     };
 
+    #[cfg(target_os = "windows")]
+    if start_minimized && !flags.no_tray && try_boot_tray_only() {
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    let _ = start_minimized;
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_ui_nsh::App>()),
         platform::AppOptions {
@@ -170,3 +250,40 @@ fn main() -> std::process::ExitCode {
 compile_error!(
     "Run this binary on macOS, Windows or Linux; use the TSX entry with nsh run for iOS and Android."
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|&v| v.to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_cli_flags_recognizes_autostart_minimized_and_overrides() {
+        let f1 = parse_cli_flags(&s(&["JLU-DrCOM-NG.exe", "--autostart", "--minimized"]));
+        assert!(f1.autostart);
+        assert!(f1.minimized);
+        assert!(f1.start_minimized());
+        assert!(!f1.no_tray);
+        assert!(!f1.has_data_dir_arg);
+
+        let f2 = parse_cli_flags(&s(&[
+            "JLU-DrCOM-NG.exe",
+            "--no-tray",
+            "--no-single-instance",
+            "--data-dir",
+            r"C:\tmp\d",
+            "--api-port",
+            "61455",
+        ]));
+        assert!(!f2.start_minimized());
+        assert!(f2.no_tray);
+        assert!(f2.no_single_instance);
+        assert!(f2.has_data_dir_arg);
+
+        let f3 = parse_cli_flags(&s(&["JLU-DrCOM-NG.exe", "--data-dir=C:\\tmp\\d2", "--minimized"]));
+        assert!(f3.start_minimized());
+        assert!(f3.has_data_dir_arg);
+    }
+}

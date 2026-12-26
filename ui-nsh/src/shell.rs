@@ -184,16 +184,18 @@ fn nav_bar(store: Store) -> impl IntoElement {
                 .transition_colors()
                 .duration(move || if store.reduce_motion() { 0.0_f32 } else { 140.0_f32 })
                 .hover(move |s| {
-                    let p = palette_of(store);
-                    if is_active() {
-                        s.bg(p.cyan_wash)
-                    } else {
-                        s.bg(p.panel_alt)
-                    }
+                    s.bg(move || {
+                        let p = palette_of(store);
+                        if is_active() {
+                            p.cyan_wash
+                        } else {
+                            p.panel_alt
+                        }
+                    })
                 })
                 .focus_visible(move |s| {
                     s.outline(px(2.0))
-                        .outline_color(palette_of(store).cyan)
+                        .outline_color(move || palette_of(store).cyan)
                         .outline_offset(px(1.0))
                 })
                 .on_press(move || store.set_tab(tab))

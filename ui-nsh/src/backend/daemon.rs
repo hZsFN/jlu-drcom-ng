@@ -458,28 +458,57 @@ pub fn shutdown_and_wait(port: u16, config_path: &Path, timeout: Duration) -> bo
     !daemon_is_up(port)
 }
 
+/// Build the command-line argument list passed to `drcomd.exe`.
+pub fn build_daemon_args(
+    config_path: &Path,
+    api_port: u16,
+    enable_tray: bool,
+    gui_exe: Option<&Path>,
+    start_idle: bool,
+) -> Vec<String> {
+    let tok_path = token_path_for(config_path);
+    let mut args = vec![
+        "--config".to_owned(),
+        config_path.to_string_lossy().into_owned(),
+        "--token-file".to_owned(),
+        tok_path.to_string_lossy().into_owned(),
+        "--api-port".to_owned(),
+        api_port.to_string(),
+    ];
+    if cfg!(target_os = "windows") && enable_tray {
+        args.push("--tray".to_owned());
+        if let Some(gui) = gui_exe {
+            args.push("--gui".to_owned());
+            args.push(gui.to_string_lossy().into_owned());
+        }
+    }
+    if start_idle {
+        args.push("--idle".to_owned());
+    }
+    args
+}
+
 /// Spawn `drcomd.exe` detached with stdout/stderr redirected to `logs/drcomd-core.log`.
 pub fn spawn_daemon(
     config_path: &Path,
     api_port: u16,
     enable_tray: bool,
 ) -> Result<Child, String> {
-    let exe = daemon_path().ok_or_else(|| "找不到原生核心 drcomd.exe".to_owned())?;
-    let tok_path = token_path_for(config_path);
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--config")
-        .arg(config_path)
-        .arg("--token-file")
-        .arg(&tok_path)
-        .arg("--api-port")
-        .arg(api_port.to_string());
+    spawn_daemon_with_mode(config_path, api_port, enable_tray, false)
+}
 
-    if cfg!(target_os = "windows") && enable_tray {
-        cmd.arg("--tray");
-        if let Ok(self_exe) = std::env::current_exe() {
-            cmd.arg("--gui").arg(self_exe);
-        }
-    }
+/// Spawn `drcomd.exe` detached, optionally in `--idle` mode (API + tray without auto-login).
+pub fn spawn_daemon_with_mode(
+    config_path: &Path,
+    api_port: u16,
+    enable_tray: bool,
+    start_idle: bool,
+) -> Result<Child, String> {
+    let exe = daemon_path().ok_or_else(|| "找不到原生核心 drcomd.exe".to_owned())?;
+    let self_exe = std::env::current_exe().ok();
+    let args = build_daemon_args(config_path, api_port, enable_tray, self_exe.as_deref(), start_idle);
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args);
 
     if let Some(data_dir) = config_path.parent() {
         let log_dir = data_dir.join("logs");
@@ -734,5 +763,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_daemon_args_handles_idle_and_tray_flags() {
+        let cfg = Path::new(r"C:\data\config.json");
+        let gui = Path::new(r"C:\app\JLU-DrCOM-NG.exe");
+        let idle_args = build_daemon_args(cfg, 61455, true, Some(gui), true);
+        assert!(idle_args.windows(2).any(|w| w == ["--config", r"C:\data\config.json"]));
+        assert!(idle_args.windows(2).any(|w| w == ["--api-port", "61455"]));
+        assert!(idle_args.contains(&"--idle".to_owned()));
+        if cfg!(target_os = "windows") {
+            assert!(idle_args.contains(&"--tray".to_owned()));
+            assert!(idle_args.windows(2).any(|w| w == ["--gui", r"C:\app\JLU-DrCOM-NG.exe"]));
+        }
+
+        let login_args = build_daemon_args(cfg, 61441, true, Some(gui), false);
+        assert!(!login_args.contains(&"--idle".to_owned()));
     }
 }

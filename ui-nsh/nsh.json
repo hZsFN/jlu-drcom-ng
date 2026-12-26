@@ -1,8 +1,8 @@
 {
   "name": "JLU-DrCOM-NG",
   "id": "io.github.hzsfn.jlu-drcom-ng",
-  "version": "3.0.0",
-  "build": 1,
+  "version": "3.0.1",
+  "build": 2,
   "rust": ".",
   "root": "App",
   "appearance": "dark",

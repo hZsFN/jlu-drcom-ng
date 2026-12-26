@@ -163,23 +163,19 @@ pub fn hud_button(
         .transition_all()
         .duration(move || if store.reduce_motion() { 0.0_f32 } else { 140.0_f32 })
         .hover(move |s| {
-            let p = palette_of(store);
             if primary {
                 s.opacity(0.92)
             } else {
-                s.bg(accent.wash(p))
+                s.bg(move || accent.wash(palette_of(store)))
             }
         })
         .active(move |s| {
-            if store.reduce_motion() {
-                s.opacity(0.86)
-            } else {
-                s.scale(0.97).opacity(0.9)
-            }
+            s.scale(move || if store.reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+                .opacity(0.9)
         })
         .focus_visible(move |s| {
             s.outline(px(2.0))
-                .outline_color(palette_of(store).cyan)
+                .outline_color(move || palette_of(store).cyan)
                 .outline_offset(px(2.0))
         })
         .on_press(on_press)
@@ -222,17 +218,14 @@ pub fn hud_button_sm(
         .accessibility_label(a11y)
         .transition_all()
         .duration(move || if store.reduce_motion() { 0.0_f32 } else { 140.0_f32 })
-        .hover(move |s| s.bg(accent.wash(palette_of(store))))
+        .hover(move |s| s.bg(move || accent.wash(palette_of(store))))
         .active(move |s| {
-            if store.reduce_motion() {
-                s.opacity(0.85)
-            } else {
-                s.scale(0.97).opacity(0.9)
-            }
+            s.scale(move || if store.reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+                .opacity(0.9)
         })
         .focus_visible(move |s| {
             s.outline(px(2.0))
-                .outline_color(palette_of(store).cyan)
+                .outline_color(move || palette_of(store).cyan)
                 .outline_offset(px(2.0))
         })
         .on_press(on_press)
@@ -297,24 +290,20 @@ pub fn hud_button_dyn(
         .transition_all()
         .duration(move || if store.reduce_motion() { 0.0_f32 } else { 140.0_f32 })
         .hover(move |s| {
-            let p = palette_of(store);
             if primary {
                 s.opacity(0.92)
             } else {
-                s.bg(accent().wash(p))
+                s.bg(move || accent().wash(palette_of(store)))
             }
         })
         .active(move |s| {
-            if store.reduce_motion() {
-                s.opacity(0.86)
-            } else {
-                s.scale(0.97).opacity(0.9)
-            }
+            s.scale(move || if store.reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+                .opacity(0.9)
         })
         .disabled_style(|s| s.opacity(0.5))
         .focus_visible(move |s| {
             s.outline(px(2.0))
-                .outline_color(palette_of(store).cyan)
+                .outline_color(move || palette_of(store).cyan)
                 .outline_offset(px(2.0))
         })
         .on_press(on_press);
@@ -398,9 +387,10 @@ pub fn hud_input(
                     .justify_center()
                     .rounded(px(RADIUS))
                     .accessibility_label("显示或隐藏密码")
-                    .hover(move |s| s.bg(palette_of(store).panel_alt))
+                    .hover(move |s| s.bg(move || palette_of(store).panel_alt))
                     .focus_visible(move |s| {
-                        s.outline(px(2.0)).outline_color(palette_of(store).cyan)
+                        s.outline(px(2.0))
+                            .outline_color(move || palette_of(store).cyan)
                     })
                     .on_press(move || revealed.update(|r| *r = !*r))
                     .child(icon_reactive(
@@ -499,7 +489,7 @@ pub fn hud_switch(
         .accessibility_label(label_str.clone())
         .focus_visible(move |s| {
             s.outline(px(2.0))
-                .outline_color(palette_of(store).cyan)
+                .outline_color(move || palette_of(store).cyan)
                 .outline_offset(px(2.0))
         })
         .on_change(move |next: &bool| on_change(*next))
@@ -511,24 +501,19 @@ pub fn hud_switch(
                 .p(px(2.0))
                 .rounded_full()
                 .border_1()
-                .border_color(track_border())
-                .bg(track_bg())
+                .border_color(track_border)
+                .bg(track_bg)
                 .transition_colors()
-                .duration(if store.reduce_motion() { 0.0_f32 } else { 150.0_f32 })
+                .duration(move || if store.reduce_motion() { 0.0_f32 } else { 150.0_f32 })
         })
         .thumb_style(move |s| {
-            let s = s
-                .w(px(16.0))
+            s.w(px(16.0))
                 .h(px(16.0))
                 .rounded_full()
-                .bg(thumb_bg())
+                .bg(thumb_bg)
+                .translate_x(move || if checked() { px(16.0) } else { px(0.0) })
                 .transition_transform()
-                .duration(if store.reduce_motion() { 0.0_f32 } else { 150.0_f32 });
-            if checked() {
-                s.translate_x(px(16.0))
-            } else {
-                s
-            }
+                .duration(move || if store.reduce_motion() { 0.0_f32 } else { 150.0_f32 })
         })
         .child(
             text(label_str)
@@ -553,21 +538,25 @@ pub fn hud_checkbox(
         .accessibility_label(label_str.clone())
         .focus_visible(move |s| {
             s.outline(px(2.0))
-                .outline_color(palette_of(store).cyan)
+                .outline_color(move || palette_of(store).cyan)
                 .outline_offset(px(2.0))
         })
         .on_change(move |next: &bool| on_change(*next))
         .indicator_style(move |s| {
-            let p = palette_of(store);
-            let on = checked();
             s.w(px(18.0))
                 .h(px(18.0))
                 .items_center()
                 .justify_center()
                 .rounded(px(3.0))
                 .border_1()
-                .border_color(if on { p.green } else { p.border })
-                .bg(if on { p.green } else { p.panel_sunk })
+                .border_color(move || {
+                    let p = palette_of(store);
+                    if checked() { p.green } else { p.border }
+                })
+                .bg(move || {
+                    let p = palette_of(store);
+                    if checked() { p.green } else { p.panel_sunk }
+                })
         })
         .indicator(when(checked, move || {
             icon(IconName::Check, 13.0, move || palette_of(store).bg)
@@ -624,15 +613,18 @@ pub fn hud_segmented(
                 .selected(is_selected)
                 .accessibility_label(label)
                 .hover(move |s| {
-                    let p = palette_of(store);
-                    if is_selected() {
-                        s.bg(p.green_wash)
-                    } else {
-                        s.bg(p.panel_alt)
-                    }
+                    s.bg(move || {
+                        let p = palette_of(store);
+                        if is_selected() {
+                            p.green_wash
+                        } else {
+                            p.panel_alt
+                        }
+                    })
                 })
                 .focus_visible(move |s| {
-                    s.outline(px(2.0)).outline_color(palette_of(store).cyan)
+                    s.outline(px(2.0))
+                        .outline_color(move || palette_of(store).cyan)
                 })
                 .on_press(move || on_select(val))
                 .child(when(is_selected, move || {
@@ -677,12 +669,12 @@ pub fn hud_progress(
                 .h(px(height_pt))
                 .rounded(px(2.0))
                 .overflow_hidden()
-                .bg(palette_of(store).panel_alt)
+                .bg(move || palette_of(store).panel_alt)
         })
         .indicator_style(move |s| {
             s.h_full()
                 .rounded(px(2.0))
-                .bg(accent.color(palette_of(store)))
+                .bg(move || accent.color(palette_of(store)))
         })
 }
 
@@ -757,9 +749,10 @@ pub fn hud_dialog(
                                 .justify_center()
                                 .rounded(px(RADIUS))
                                 .accessibility_label("关闭对话框")
-                                .hover(move |s| s.bg(palette_of(store).panel))
+                                .hover(move |s| s.bg(move || palette_of(store).panel))
                                 .focus_visible(move |s| {
-                                    s.outline(px(2.0)).outline_color(palette_of(store).cyan)
+                                    s.outline(px(2.0))
+                                        .outline_color(move || palette_of(store).cyan)
                                 })
                                 .on_press(on_close)
                                 .child(icon(IconName::Close, 16.0, move || {
@@ -840,7 +833,7 @@ pub fn hud_toast(store: Store) -> impl IntoElement {
                                 .justify_center()
                                 .rounded(px(RADIUS))
                                 .accessibility_label("关闭提示")
-                                .hover(move |s| s.bg(palette_of(store).panel))
+                                .hover(move |s| s.bg(move || palette_of(store).panel))
                                 .on_press(move || store.toast.set(None))
                                 .child(icon(IconName::Close, 14.0, move || {
                                     palette_of(store).text_muted

@@ -12,7 +12,7 @@
 #include "lifecycle.h"
 
 #ifndef DRCOMD_VERSION
-#define DRCOMD_VERSION "3.0.0"
+#define DRCOMD_VERSION "3.0.1"
 #endif
 
 #ifdef _WIN32
@@ -1073,6 +1073,7 @@ static void usage(void)
            "  --api-port <n>       status/control port (default: 61441)\n"
            "  --gui <path>         window binary the tray menu should open\n"
            "  --tray               show a notification-area icon (Windows)\n"
+           "  --idle               start API/tray in idle state without authenticating\n"
            "  --no-api             run without the HTTP listener\n"
            "  --dry-run            load the config, print what was found, exit\n"
            "  --once               authenticate once and exit (no reconnect loop)\n"
@@ -1085,7 +1086,7 @@ static int run_drcomd(int argc, char **argv)
 {
     const char *config_path = NULL;
     int api_port = 0;
-    int no_api = 0, dry_run = 0, once = 0, want_tray = 0, dump_hex = 0;
+    int no_api = 0, dry_run = 0, once = 0, want_tray = 0, dump_hex = 0, start_idle = 0;
     char default_path[1024];
 
     for (int i = 1; i < argc; i++) {
@@ -1098,6 +1099,7 @@ static int run_drcomd(int argc, char **argv)
             snprintf(g_gui_path, sizeof g_gui_path, "%s", argv[++i]);
         }
         else if (strcmp(argv[i], "--tray") == 0) want_tray = 1;
+        else if (strcmp(argv[i], "--idle") == 0) start_idle = 1;
         else if (strcmp(argv[i], "--no-api") == 0) no_api = 1;
         else if (strcmp(argv[i], "--dry-run") == 0) dry_run = 1;
         else if (strcmp(argv[i], "--once") == 0) once = 1;
@@ -1131,8 +1133,12 @@ static int run_drcomd(int argc, char **argv)
     char err[512] = {0};
     int cfg_api = 0;
     if (drcom_config_load(g_config_path, &cfg, err, sizeof err, &cfg_api) != 0) {
-        printf("配置加载失败：%s\n  (%s)\n", err, g_config_path);
-        return 3;
+        if (!start_idle) {
+            printf("配置加载失败：%s\n  (%s)\n", err, g_config_path);
+            return 3;
+        }
+        printf("提示：--idle 模式启动，暂未加载有效账号配置（%s）\n", err);
+        engine_config_defaults(&cfg);
     }
     if (api_port == 0) api_port = (cfg_api > 0 && cfg_api != 8862) ? cfg_api : 61441;
     if (dump_hex) cfg.protocol_hex = 1;
@@ -1152,7 +1158,7 @@ static int run_drcomd(int argc, char **argv)
         return 0;
     }
 
-    if (!cfg.account[0] || !cfg.password[0]) {
+    if (!start_idle && (!cfg.account[0] || !cfg.password[0])) {
         printf("账号或密码为空，无法认证\n");
         return 3;
     }
@@ -1180,11 +1186,15 @@ static int run_drcomd(int argc, char **argv)
     if (!e) { printf("engine_create 失败\n"); plat_event_destroy(&g_stop_evt); return 4; }
     g_engine = e;
 
-    if (engine_start(e) != 0) {
-        printf("engine_start 失败\n");
-        engine_destroy(e);
-        plat_event_destroy(&g_stop_evt);
-        return 4;
+    if (!start_idle) {
+        if (engine_start(e) != 0) {
+            printf("engine_start 失败\n");
+            engine_destroy(e);
+            plat_event_destroy(&g_stop_evt);
+            return 4;
+        }
+    } else {
+        log_line("info", "以待机模式启动（未自动认证）", NULL);
     }
 
     plat_thread_t api = 0;

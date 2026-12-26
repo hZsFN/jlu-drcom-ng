@@ -1136,7 +1136,12 @@ impl Store {
             "high_contrast" => cfg.ui.high_contrast = value,
             "hud_decorations" => cfg.ui.hud_decorations = value,
             "scanline_animation" => cfg.ui.scanline_animation = value,
-            "auto_login_on_launch" => cfg.ui.auto_login_on_launch = value,
+            "auto_login_on_launch" => {
+                cfg.ui.auto_login_on_launch = value;
+                if let Some(acc) = cfg.active_account_mut() {
+                    acc.auto_login = value;
+                }
+            }
             "release_ui_on_close" => cfg.ui.release_ui_on_close = value,
             "notifications" => cfg.ui.notifications = value,
             _ => {}
